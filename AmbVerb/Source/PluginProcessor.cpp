@@ -2,6 +2,9 @@
 #include "PluginProcessor.h"
 
 #include "ReverbEngine.hpp"
+#if defined(AMBVERB_SPATIAL_STEREO)
+ #include "SpatialStereo.hpp"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -39,6 +42,9 @@ public:
             transitionPosition = -std::max(active->onset, replacement->onset);
         }
         initialiseGains();
+       #if defined(AMBVERB_SPATIAL_STEREO)
+        spatial.reset();
+       #endif
     }
 
     void process(juce::AudioBuffer<float>& buffer) noexcept
@@ -75,7 +81,7 @@ public:
                                       count, nullptr, nullptr, &activity);
             else
                 active->process(input.getArrayOfReadPointers(), gains.getArrayOfReadPointers(), count);
-            writeOutput(buffer, offset, count);
+            writeOutput(buffer, offset, count, activity);
             if (fading && transitionPosition >= fadeLength) {
                 replacement->finishTransition(*active);
                 active.swap(replacement);
@@ -249,7 +255,9 @@ private:
 
     void readInput(const juce::AudioBuffer<float>& buffer, int offset, int count) noexcept
     {
-       #if defined(AMBVERB_STEREO_COMPATIBILITY)
+       #if defined(AMBVERB_SPATIAL_STEREO)
+        spatial.input(buffer, offset, count, input);
+       #elif defined(AMBVERB_STEREO_COMPATIBILITY)
         input.clear();
         const auto* left = buffer.getReadPointer(0, offset);
         const auto* right = buffer.getReadPointer(1, offset);
@@ -265,9 +273,16 @@ private:
        #endif
     }
 
-    void writeOutput(juce::AudioBuffer<float>& buffer, int offset, int count) noexcept
+    void writeOutput(juce::AudioBuffer<float>& buffer, int offset, int count,
+                     [[maybe_unused]] std::array<float, 3>& activity) noexcept
     {
-       #if defined(AMBVERB_STEREO_COMPATIBILITY)
+       #if defined(AMBVERB_SPATIAL_STEREO)
+        const int oldDelay = active->onset - DirectLead;
+        const int newDelay = fading ? replacement->onset - DirectLead : oldDelay;
+        const float peak = spatial.output(buffer, offset, count, active->output, gains.getReadPointer(0),
+                                          oldDelay, newDelay, fading ? mixRamp.data() : nullptr);
+        activity[0] = std::max(activity[0], peak);
+       #elif defined(AMBVERB_STEREO_COMPATIBILITY)
         const auto* w = active->output.getReadPointer(0);
         const auto* y = active->output.getReadPointer(1);
         auto* left = buffer.getWritePointer(0, offset);
@@ -286,6 +301,9 @@ private:
     AmbVerbAudioProcessor& processor;
     const int processingOrder, channels;
     const double sampleRate;
+   #if defined(AMBVERB_SPATIAL_STEREO)
+    ambverb::spatial::SpatialStereo spatial { processor.getParameterState(), sampleRate };
+   #endif
     const int workers, fadeLength, inputFade;
     juce::AudioBuffer<float> input, splitBuffer, gains;
     std::array<float, MaxChunkSize> inputRamp {}, mixRamp {}, tailRamp {};
@@ -310,13 +328,13 @@ AmbVerbAudioProcessor::AmbVerbAudioProcessor()
     : AudioProcessor(BusesProperties()
                      #if !JucePlugin_IsMidiEffect
                       #if !JucePlugin_IsSynth
-                       #if defined(AMBVERB_STEREO_COMPATIBILITY)
+                       #if defined(AMBVERB_STEREO_COMPATIBILITY) || defined(AMBVERB_SPATIAL_STEREO)
                      .withInput("Input", juce::AudioChannelSet::stereo(), true)
                        #else
                      .withInput("Input", juce::AudioChannelSet::ambisonic(DefaultAmbisonicsOrder), true)
                        #endif
                       #endif
-                      #if defined(AMBVERB_STEREO_COMPATIBILITY)
+                      #if defined(AMBVERB_STEREO_COMPATIBILITY) || defined(AMBVERB_SPATIAL_STEREO)
                      .withOutput("Output", juce::AudioChannelSet::stereo(), true)
                       #else
                      .withOutput("Output", juce::AudioChannelSet::ambisonic(DefaultAmbisonicsOrder), true)
@@ -394,6 +412,9 @@ juce::AudioProcessorValueTreeState::ParameterLayout AmbVerbAudioProcessor::creat
         juce::NormalisableRange<float> { 0.01f, 1.0f, 0.001f },
         0.25f));
 
+   #if defined(AMBVERB_SPATIAL_STEREO)
+    ambverb::spatial::addParameters(layout);
+   #endif
     return layout;
 }
 
@@ -447,7 +468,9 @@ void AmbVerbAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock
     if (!(sampleRate >= 8000.0 && sampleRate <= 96000.0) || samplesPerBlock <= 0)
         return;
 
-   #if defined(AMBVERB_STEREO_COMPATIBILITY)
+   #if defined(AMBVERB_SPATIAL_STEREO)
+    constexpr int order = 7;
+   #elif defined(AMBVERB_STEREO_COMPATIBILITY)
     const int order = ReferenceOrder;
    #else
     const int order = getChannelLayoutOfBus(true, 0).getAmbisonicOrder();
@@ -489,7 +512,7 @@ bool AmbVerbAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) c
    #else
     if (layouts.inputBuses.size() != 1 || layouts.outputBuses.size() != 1)
         return false;
-    #if defined(AMBVERB_STEREO_COMPATIBILITY)
+    #if defined(AMBVERB_STEREO_COMPATIBILITY) || defined(AMBVERB_SPATIAL_STEREO)
     return layouts.getMainInputChannelSet() == juce::AudioChannelSet::stereo()
         && layouts.getMainOutputChannelSet() == juce::AudioChannelSet::stereo();
     #else
@@ -530,7 +553,7 @@ void AmbVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
     if (samples == 0)
         return;
 
-   #if defined(AMBVERB_STEREO_COMPATIBILITY)
+   #if defined(AMBVERB_STEREO_COMPATIBILITY) || defined(AMBVERB_SPATIAL_STEREO)
     constexpr int expectedChannels = 2;
    #else
     const int expectedChannels = channelCountForOrder(displayOrder.load(std::memory_order_relaxed));

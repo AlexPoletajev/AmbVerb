@@ -38,6 +38,11 @@ int main(int argc, char** argv)
     }
 
     plugin->prepareToPlay(48000.0, 256);
+   #if defined(AMBVERB_SPATIAL_STEREO)
+    constexpr double aspect = 0.736;
+   #else
+    constexpr double aspect = 0.64;
+   #endif
     for (int pass = 0; pass < 2; ++pass) {
         if (!plugin->hasEditor()) {
             std::cerr << "The VST3 controller did not expose a view\n";
@@ -46,7 +51,7 @@ int main(int argc, char** argv)
         std::unique_ptr<juce::AudioProcessorEditor> editor(plugin->createEditorAndMakeActive());
         if (editor == nullptr || editor->getWidth() < 400 || editor->getHeight() < 256
             || !editor->isResizable()
-            || std::abs(editor->getWidth() * 0.64 - editor->getHeight()) > 2.0) {
+            || std::abs(editor->getWidth() * aspect - editor->getHeight()) > 2.0) {
             std::cerr << "Invalid VST3 view bounds or resizing support\n";
             return 1;
         }
@@ -90,6 +95,7 @@ int main(int argc, char** argv)
                                 std::cerr << "Non-finite output at " << position + i << '\n';
                                 return 1;
                             }
+                           #if !defined(AMBVERB_SPATIAL_STEREO)
                             if (position + i == 2400) {
                                 const double amplitude = ch == 0 ? 0.5 : ch == channels - 1 ? 0.25 : 0.0;
                                 if (std::abs(v - amplitude * std::pow(10.0, -4.0 / 20.0)) > 1.0e-5) {
@@ -97,6 +103,7 @@ int main(int argc, char** argv)
                                     return 1;
                                 }
                             }
+                           #endif
                             if (position + i > 0.1 * rate)
                                 tail[static_cast<size_t>(ch)] += v * v;
                         }

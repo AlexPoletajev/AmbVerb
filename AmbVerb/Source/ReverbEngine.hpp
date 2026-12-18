@@ -21,13 +21,20 @@ struct RoomSettings
 class ReverbEngine
 {
 public:
+   #if defined(AMBVERB_SPATIAL_STEREO)
+    // The scene renderer computes all four direct paths separately.
+    static constexpr bool renderDirect = false;
+   #else
+    static constexpr bool renderDirect = true;
+   #endif
+
     ReverbEngine(RoomSettings room, int channels, double sampleRate,
                  std::shared_ptr<const ScheduledConvolution::Filters> filters, int workers = 0)
         : settings(room), onset(wetOnset(room.size)),
           output(channels, MaxChunkSize), early(std::make_unique<ScheduledConvolution>(
               std::move(filters), workers >= 1)),
           late(channels, sampleRate, room.size, room.decay, room.ratio, workers >= 2),
-          earlyOutput(channels, MaxChunkSize), directHistory(channels, DelayBufferSize),
+          earlyOutput(channels, MaxChunkSize), directHistory(renderDirect ? channels : 0, DelayBufferSize),
           earlyHistory(channels, DelayBufferSize)
     {
         jassert(onset >= early->latency());
@@ -104,13 +111,17 @@ public:
         });
 
         for (int ch = 0; ch < output.getNumChannels(); ++ch) {
-            auto* direct = directHistory.getWritePointer(ch);
+            auto* direct = renderDirect ? directHistory.getWritePointer(ch) : nullptr;
             const auto* reflections = earlyHistory.getReadPointer(ch);
             auto* result = output.getWritePointer(ch);
             auto* split = splitInput != nullptr ? earlyOutput.getWritePointer(ch) : nullptr;
             for (int i = 0; i < samples; ++i) {
                 const int pos = writePosition + i;
-                direct[pos & mask] = input[ch][i];
+                float dry = 0.f;
+                if constexpr (renderDirect) {
+                    direct[pos & mask] = input[ch][i];
+                    dry = direct[(pos + DelayBufferSize - directDelay) & mask] * gains[0][i];
+                }
                 const float wet = reflections[(pos + DelayBufferSize - earlyDelay) & mask] * gains[1][i];
                 if (split != nullptr)
                     split[i] = wet;
@@ -121,13 +132,12 @@ public:
                     if (ch < 2)
                    #endif
                     {
-                        const float dry = direct[(pos + DelayBufferSize - directDelay) & mask] * gains[0][i];
                         (*peaks)[0] = std::max((*peaks)[0], std::abs(dry));
                         (*peaks)[1] = std::max((*peaks)[1], std::abs(wet));
                         (*peaks)[2] = std::max((*peaks)[2], std::abs(result[i] * gains[2][i]));
                     }
                 }
-                result[i] = direct[(pos + DelayBufferSize - directDelay) & mask] * gains[0][i]
+                result[i] = dry
                     + (split != nullptr ? 0.0f : wet) + result[i] * gains[2][i];
             }
         }

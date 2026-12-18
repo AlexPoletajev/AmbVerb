@@ -26,6 +26,8 @@ In the editor, click **Trace** to follow a slowed-down impulse through the room.
 
 **Ambisonics** · Use matching AmbiX buses (ACN/SN3D) on input and output. AmbVerb starts at third order and follows the host from **4 to 64 channels**. Place your speaker or headphone decoder after the plug-in. For higher orders, start with VST3. Some Audio Unit hosts expose fewer layouts.
 
+[**Spatial Stereo**](docs/guide.md#spatial-stereo) · Place two sources and aim two virtual microphones in the **Scene** view. Drag a source ring to change its radius. The plug-in keeps a stereo bus on both sides and renders a seventh-order field internally.
+
 **Stereo** · Use the separate stereo build on a two-channel track. It folds the result back to stereo without binaural processing. On a send, select **Wet only** to avoid a second copy of the delayed direct sound.
 
 [Orders, channel counts and host support](docs/guide.md#routing) · [Signal path and timing](docs/guide.md#signal-path-and-timing)

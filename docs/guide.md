@@ -47,6 +47,39 @@ maps the sum and difference to W and Y of the third-order core and folds
 these two components back to L/R. It exposes two inputs and two outputs.
 It is a stereo effect, with no binaural rendering or multichannel output.
 
+### Spatial Stereo
+
+**AmbVerb Spatial Stereo** takes a stereo track and treats L and R as two
+sources in one seventh-order room. The two microphones feed the stereo output
+directly. The track needs no Ambisonic routing or external decoder.
+
+- Drag either gold circle in **Scene** to move its source. Pull the ring or its
+  dot to spread the source. Increasing **Radius** softens directional detail.
+  **Height** sets the vertical offset from the mic plane.
+- Drag a mint square to move a mic. Turn its arrow to change the bearing.
+  The lobe shows relative pickup by angle. **Focus** moves from omni (0)
+  through cardioid (1) to a narrow seventh-order pattern (7).
+- Select **Src L**, **Src R**, **Mic L** or **Mic R** for exact coordinates,
+  including when objects overlap. All 16 scene parameters support automation
+  and project recall. **Reset scene** leaves the room and mix intact.
+- To hear spacing, move both microphones to the same point with matching
+  settings, then drag one sideways. To isolate the reflections use **Wet only**.
+  The **Response** tab shows the room core before scene-dependent propagation.
+
+The 6 × 3.6 m grid defines placement coordinates. Room size still controls
+the algorithm's delays in samples. Each direct path adds its own source-to-mic
+travel time at 343 m/s to the base direct delay. The source inspector shows
+just this extra travel time. **Distance** remains a separate direct gain control.
+
+The wet encoder uses ACN/SN3D relative to the mic midpoint. Source radius
+sets a Gaussian taper by degree. Early reflections use the 64-channel field
+and the late network retains its omnidirectional W input. The output samples
+128 plane waves with a shared spacing delay and per-mic time offsets. This
+approximates translation of the wet field. Very wide spacings can colour high
+frequencies. The direct paths use geometric distances and the integrated
+microphone response. Scene changes ramp over 25 ms and leave the room filters
+running.
+
 ## Working with the editor
 
 Choose a room in the header or step through the six presets with the arrows.
@@ -163,7 +196,19 @@ ctest --test-dir Build-Stereo -C Release --output-on-failure
 
 ### Optional macOS convolution workers
 
-For a separate native seventh-order VST3 with two convolution workers per room, use the following build. The standard configuration keeps `AMBVERB_DSP_WORKERS=0`. Set it to `1` for early reflections only, or `2` to include the late-field correction. The setting takes effect on a 64-channel bus when the host reports realtime processing at preparation. Lower orders use the ordinary scheduler. Stereo builds require zero workers.
+For [Spatial Stereo](#spatial-stereo) use a dedicated build directory. This variant
+has its own plug-in code `AvSp` and enables two convolution workers by default
+on macOS. Leave `AMBVERB_STEREO_COMPATIBILITY` off.
+
+```sh
+cmake -S . -B Build-Spatial -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
+  -DAMBVERB_SPATIAL_STEREO=ON
+cmake --build Build-Spatial --config Release --parallel 3 --target \
+  AmbVerb_VST3 AmbVerbVst3HostTest AmbVerbProcessorChecks AmbVerbPartitionedConvolutionTest
+ctest --test-dir Build-Spatial -C Release --output-on-failure
+```
+
+For a separate native seventh-order VST3 with two convolution workers per room, use the following build. The standard configuration keeps `AMBVERB_DSP_WORKERS=0`. Set it to `1` for early reflections only, or `2` to include the late-field correction. The setting takes effect on a 64-channel bus when the host reports realtime processing at preparation. Lower orders use the ordinary scheduler. The third-order stereo compatibility build requires zero workers.
 
 ```sh
 cmake -S . -B Build-HOA-MT -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \

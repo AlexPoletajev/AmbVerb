@@ -1,5 +1,8 @@
 #include "PluginEditor.h"
 #include "ResponseView.hpp"
+#if defined(AMBVERB_SPATIAL_STEREO)
+ #include "SpatialView.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -8,8 +11,13 @@
 namespace
 {
 using namespace ambverb::ui;
-constexpr int panelWidth = 1000, panelHeight = 640;
-constexpr int headerHeight = 64, footerY = 574, dividerX = 439;
+#if defined(AMBVERB_SPATIAL_STEREO)
+constexpr int extra = 96;
+#else
+constexpr int extra = 0;
+#endif
+constexpr int panelWidth = 1000, panelHeight = 640 + extra;
+constexpr int headerHeight = 64, footerY = 574 + extra, dividerX = 439;
 
 struct Control
 {
@@ -123,7 +131,20 @@ public:
         setOpaque(true);
         setSize(panelWidth, panelHeight);
         addAndMakeVisible(view);
-        view.setBounds(18, headerHeight, 964, 318);
+        view.setBounds(18, headerHeight + extra/2, 964, 318);
+       #if defined(AMBVERB_SPATIAL_STEREO)
+        addAndMakeVisible(stage);
+        stage.setBounds(18, headerHeight, 964, 318 + extra);
+        addAndMakeVisible(sceneTab);
+        addAndMakeVisible(responseTab);
+        sceneTab.setBounds(779, 13, 94, 38);
+        responseTab.setBounds(878, 13, 104, 38);
+        sceneTab.setComponentID("sceneTab");
+        responseTab.setComponentID("responseTab");
+        sceneTab.onClick = [this] { showScene(true); };
+        responseTab.onClick = [this] { showScene(false); };
+        showScene(true);
+       #endif
         for (int i = 0; i < static_cast<int>(std::size(controls)); ++i) {
             const auto& definition = controls[i];
             auto& slider = sliders[static_cast<size_t>(i)];
@@ -140,12 +161,12 @@ public:
                 slider.setRotaryParameters(juce::degreesToRadians(215.0f),
                                            juce::degreesToRadians(505.0f), true);
                 slider.setTextBoxStyle(juce::Slider::TextBoxBelow, false, 116, 27);
-                slider.setBounds(17 + 139 * i, 420, 139, 137);
+                slider.setBounds(17 + 139 * i, 420 + extra, 139, 137);
             } else {
                 slider.setSliderStyle(juce::Slider::LinearHorizontal);
                 slider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 89, 27);
                 const int mix = i - distanceIndex;
-                slider.setBounds(462 + 270 * (mix % 2), 401 + 84 * (mix / 2), 244, 67);
+                slider.setBounds(462 + 270 * (mix % 2), 401 + extra + 84 * (mix / 2), 244, 67);
             }
             attachments.add(new Attachment(audio.getParameterState(), definition.id, slider));
             slider.textFromValueFunction = [i](double v) { return displayValue(i, v); };
@@ -185,7 +206,7 @@ public:
         forward.onClick = [this] { applyRoom((preset.getSelectedItemIndex() + 1) % roomCount); };
 
         wet.setComponentID("wetOnly");
-        wet.setBounds(539, 401, 71, 27);
+        wet.setBounds(539, 401 + extra, 71, 27);
         wet.setTooltip("Mute the direct path for use on a send. Click again to restore distance.");
         wet.onClick = [this] { setParameter(distanceIndex, wet.getToggleState() ? dryDistance : 1.0f); };
 
@@ -207,13 +228,18 @@ public:
         using namespace ambverb::ui;
         g.fillAll(background);
         g.setColour(surface);
-        g.fillRect(0, 390, panelWidth, footerY - 390);
+        g.fillRect(0, 390 + extra, panelWidth, footerY - (390 + extra));
         g.setColour(border);
         g.drawHorizontalLine(footerY, 0.0f, panelWidth);
-        g.drawVerticalLine(dividerX, 405.0f, 558.0f);
+        g.drawVerticalLine(dividerX, 405.0f + extra, 558.0f + extra);
 
         if (g.getClipBounds().getY() < headerHeight) {
             drawLogo(g);
+           #if defined(AMBVERB_SPATIAL_STEREO)
+            text(g, "Spatial Stereo", mint, 18, { 198, 14, 147, 36 }, juce::Justification::centredLeft, true);
+            text(g, changing ? "Blending..." : "7th / 64 ch", changing ? gold : secondary, 16,
+                 { 656, 14, 118, 36 }, juce::Justification::centred, true);
+           #else
            #if defined(AMBVERB_STEREO_COMPATIBILITY)
             const juce::String format("Stereo I/O");
             const juce::String detail("3rd order core");
@@ -228,11 +254,21 @@ public:
             g.drawVerticalLine(851, 22.0f, 42.0f);
             text(g, changing ? "Blending..." : detail, changing ? gold : secondary, 15.0f,
                  { 871, 14, 111, 36 });
+           #endif
         }
 
-        if (g.getClipBounds().intersects(juce::Rectangle<int> { 0, 390, panelWidth, footerY - 390 })) {
+       #if defined(AMBVERB_SPATIAL_STEREO)
+        if (view.isVisible()) {
+            text(g, "Room response", mint, 17, { 30, 66, 300, 41 }, juce::Justification::centredLeft, true);
+            text(g, "Reference timing before source travel and microphone spacing", secondary, 15,
+                 { 350, 66, 620, 41 }, juce::Justification::centredRight);
+            text(g, "Use Scene to place your sources and aim the microphones.", secondary, 15,
+                 { 20, 433, 960, 42 }, juce::Justification::centred);
+        }
+       #endif
+        if (g.getClipBounds().intersects(juce::Rectangle<int> { 0, 390 + extra, panelWidth, footerY - (390 + extra) })) {
             for (int i = 0; i < distanceIndex; ++i)
-                text(g, controls[i].title, ink, 16.5f, { 17 + 139 * i, 396, 139, 25 },
+                text(g, controls[i].title, ink, 16.5f, { 17 + 139 * i, 396 + extra, 139, 25 },
                      juce::Justification::centred, true);
 
             for (int i = distanceIndex; i < static_cast<int>(std::size(controls)); ++i) {
@@ -246,6 +282,16 @@ public:
     }
 
 private:
+   #if defined(AMBVERB_SPATIAL_STEREO)
+    void showScene(bool visible)
+    {
+        sceneTab.setToggleState(visible, juce::dontSendNotification);
+        responseTab.setToggleState(!visible, juce::dontSendNotification);
+        stage.setVisible(visible);
+        view.setVisible(!visible);
+        repaint();
+    }
+   #endif
     void setParameter(int index, float value)
     {
         if (auto* param = audio.getParameterState().getParameter(controls[index].id)) {
@@ -321,7 +367,7 @@ private:
             updateRoomTip(rate);
         }
         changing = updating;
-       #if defined(AMBVERB_STEREO_COMPATIBILITY)
+       #if defined(AMBVERB_STEREO_COMPATIBILITY) || defined(AMBVERB_SPATIAL_STEREO)
         const int channels = 2;
        #else
         const int channels = channelCountForOrder(order);
@@ -337,6 +383,10 @@ private:
         for (size_t i = 0; i < sliders.size(); ++i)
             if (sliders[i].isMouseOverOrDragging(true))
                 focus = static_cast<int>(i);
+       #if defined(AMBVERB_SPATIAL_STEREO)
+        if (stage.isVisible())
+            stage.tick(meter[0], meter[1]);
+       #endif
         view.tick(*std::max_element(meter.begin(), meter.end()), focus, audio.takePathPeaks());
         if (needsPaint)
             repaint(0, footerY, panelWidth, panelHeight - footerY);
@@ -346,10 +396,10 @@ private:
 
     void mouseMove(const juce::MouseEvent& event) override
     {
-        const int x = event.y >= 580 && event.y < 634 && event.x >= 154 && event.x < 798
+        const int x = event.y >= 580 + extra && event.y < 634 + extra && event.x >= 154 && event.x < 798
                     ? event.x : -1;
-        if (hoverX != x || (x >= 0 && hoverY != event.y)) {
-            hoverY = event.y;
+        if (hoverX != x || (x >= 0 && hoverY != event.y - extra)) {
+            hoverY = event.y - extra;
             hoverX = x;
             repaint(0, footerY, panelWidth, panelHeight - footerY);
         }
@@ -366,10 +416,11 @@ private:
     void drawMeters(juce::Graphics& g) const
     {
         using namespace ambverb::ui;
+        g.addTransform(juce::AffineTransform::translation(0.0f, extra));
         float peak = *std::max_element(meter.begin(), meter.end());
         juce::String caption("OUTPUT");
 
-       #if defined(AMBVERB_STEREO_COMPATIBILITY)
+       #if defined(AMBVERB_STEREO_COMPATIBILITY) || defined(AMBVERB_SPATIAL_STEREO)
         for (size_t i = 0; i < 2; ++i) {
             const int y = 588 + 19 * static_cast<int>(i);
             text(g, i == 0 ? "L" : "R", secondary, 13.0f, { 158, y - 6, 18, 19 }, juce::Justification::centred, true);
@@ -451,6 +502,10 @@ private:
     AmbVerbAudioProcessor& audio;
     ambverb::ui::Controls skin;
     ambverb::ui::ResponseView view;
+   #if defined(AMBVERB_SPATIAL_STEREO)
+    ambverb::ui::SpatialView stage { audio.getParameterState() };
+    juce::TextButton sceneTab { "Scene" }, responseTab { "Response" };
+   #endif
     std::array<ParameterSlider, std::size(controls)> sliders;
     juce::OwnedArray<Attachment> attachments;
     juce::ComboBox preset;
@@ -470,7 +525,7 @@ AmbVerbAudioProcessorEditor::AmbVerbAudioProcessorEditor(AmbVerbAudioProcessor& 
 {
     addAndMakeVisible(*panel);
     setResizable(true, true);
-    setResizeLimits(800, 512, 1600, 1024);
+    setResizeLimits(800, panelHeight * 4 / 5, 1600, panelHeight * 8 / 5);
     if (auto* limits = getConstrainer())
         limits->setFixedAspectRatio(static_cast<double>(panelWidth) / panelHeight);
     setSize(panelWidth, panelHeight);

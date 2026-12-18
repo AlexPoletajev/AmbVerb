@@ -27,7 +27,17 @@ set(AMBVERB_MATRIX_DIR "${CMAKE_CURRENT_SOURCE_DIR}/AmbVerb/RotationMatrices")
 option(AMBVERB_STEREO_COMPATIBILITY
     "Expose a stereo bus and encode/decode it around the 16-channel DSP core"
     OFF)
-set(AMBVERB_DSP_WORKERS 0 CACHE STRING "Convolution workers per seventh-order room on macOS (0, 1 or 2)")
+option(AMBVERB_SPATIAL_STEREO
+    "Expose stereo I/O around a seventh-order scene with two virtual microphones"
+    OFF)
+if (AMBVERB_SPATIAL_STEREO AND AMBVERB_STEREO_COMPATIBILITY)
+    message(FATAL_ERROR "Choose either Spatial Stereo or the legacy stereo build")
+endif()
+set(default_workers 0)
+if (AMBVERB_SPATIAL_STEREO AND CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+    set(default_workers 2)
+endif()
+set(AMBVERB_DSP_WORKERS ${default_workers} CACHE STRING "Convolution workers per seventh-order room on macOS (0, 1 or 2)")
 set_property(CACHE AMBVERB_DSP_WORKERS PROPERTY STRINGS 0 1 2)
 if (NOT AMBVERB_DSP_WORKERS MATCHES "^[0-2]$")
     message(FATAL_ERROR "AMBVERB_DSP_WORKERS must be 0, 1 or 2")
@@ -41,7 +51,12 @@ if (NOT AMBVERB_DEFAULT_ORDER MATCHES "^[1-7]$")
 endif()
 # New stereo builds should be usable alongside the original third-order plug-in.
 # Preserve explicit overrides and warn about directories carrying old cache values.
-if (AMBVERB_STEREO_COMPATIBILITY)
+if (AMBVERB_SPATIAL_STEREO)
+    set(AMBVERB_PRODUCT_NAME "AmbVerb Spatial Stereo")
+    set(AMBVERB_BUNDLE_ID "com.alexanderpoletajev.ambverb.spatialstereo")
+    set(AMBVERB_PLUGIN_CODE "AvSp")
+    set(AMBVERB_DEFAULT_ORDER 7)
+elseif (AMBVERB_STEREO_COMPATIBILITY)
     set(AMBVERB_PRODUCT_NAME "AmbVerb Stereo" CACHE STRING "Displayed plug-in product name")
     set(AMBVERB_BUNDLE_ID "com.alexanderpoletajev.ambverb.stereo" CACHE STRING "Plug-in bundle identifier")
     set(AMBVERB_PLUGIN_CODE "AvSt" CACHE STRING "Four-character plug-in code")
@@ -160,7 +175,13 @@ target_compile_definitions(AmbVerb
         AMBVERB_DEFAULT_ORDER=${AMBVERB_DEFAULT_ORDER}
 )
 
-if (AMBVERB_STEREO_COMPATIBILITY)
+if (AMBVERB_SPATIAL_STEREO)
+    target_sources(AmbVerb PRIVATE
+        "${AMBVERB_SOURCE_DIR}/SpatialScene.hpp"
+        "${AMBVERB_SOURCE_DIR}/SpatialStereo.hpp"
+        "${AMBVERB_SOURCE_DIR}/SpatialView.hpp")
+    target_compile_definitions(AmbVerb PUBLIC AMBVERB_SPATIAL_STEREO=1)
+elseif (AMBVERB_STEREO_COMPATIBILITY)
     target_compile_definitions(AmbVerb PUBLIC AMBVERB_STEREO_COMPATIBILITY=1)
 endif()
 
@@ -208,7 +229,11 @@ if (BUILD_TESTING)
             -P "${CMAKE_CURRENT_SOURCE_DIR}/Tests/ValidateRotationMatrices.cmake"
     )
 
-    ambverb_processor_tool(AmbVerbProcessorChecks ProcessorChecks.cpp)
+    if (AMBVERB_SPATIAL_STEREO)
+        ambverb_processor_tool(AmbVerbProcessorChecks SpatialStereoMain.cpp)
+    else()
+        ambverb_processor_tool(AmbVerbProcessorChecks ProcessorChecks.cpp)
+    endif()
     add_test(NAME AmbVerbProcessor COMMAND AmbVerbProcessorChecks)
 
     juce_add_console_app(AmbVerbVst3HostTest PRODUCT_NAME "AmbVerb VST3 Host Test")
@@ -220,7 +245,10 @@ if (BUILD_TESTING)
     add_dependencies(AmbVerbVst3HostTest AmbVerb_VST3)
     get_target_property(vst3_path AmbVerb_VST3 JUCE_PLUGIN_ARTEFACT_FILE)
     set(host_order ${AMBVERB_DEFAULT_ORDER})
-    if (AMBVERB_STEREO_COMPATIBILITY)
+    if (AMBVERB_SPATIAL_STEREO)
+        set(host_order 0)
+        target_compile_definitions(AmbVerbVst3HostTest PRIVATE AMBVERB_SPATIAL_STEREO=1)
+    elseif (AMBVERB_STEREO_COMPATIBILITY)
         set(host_order 0)
     endif()
     add_test(NAME AmbVerbVst3Host COMMAND AmbVerbVst3HostTest "${vst3_path}" ${host_order})
@@ -267,6 +295,10 @@ if (BUILD_TESTING)
         COMMAND AmbVerbPartitionedConvolutionTest
     )
 
+    if (AMBVERB_SPATIAL_STEREO)
+        # Native bus benchmarks and reference audio expect HOA or the W/Y fold-down.
+        return()
+    endif()
     ambverb_processor_tool(AmbVerbDspBenchmark DspBenchmarkMain.cpp)
     set(AMBVERB_BENCHMARK_ARTIFACT_DIR
         "${CMAKE_CURRENT_BINARY_DIR}/DspBenchmark")
