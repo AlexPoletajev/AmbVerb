@@ -1,10 +1,25 @@
 # AmbVerb
 
-AmbVerb is a JUCE reverb for full-sphere Ambisonics. Directional early
-reflections use three frequency-dependent rotations. A feedback delay network
-(FDN) creates the diffuse tail.
+**How far away can a note sound if its direction stays the same?**
 
-![AmbVerb on a seventh-order, 64-channel bus](docs/AmbVerb.png)
+I built AmbVerb to explore that question in my [master’s thesis at TU Berlin](Master%20Thesis.pdf) in 2017. I wanted to hear a source recede while the room stayed put. The Distance control changes the direct sound. Three frequency-dependent rotations shape the early reflections, and a feedback delay network lets the room ring after the note ends.
+
+I made the first versions as a Pure Data external and an audio plug-in. Returning to the project, I rebuilt the processing and editor in C++ and JUCE. The native plug-in follows the host from **first to seventh order, 4 to 64 channels**. It starts at third order so an existing session opens with the familiar layout.
+
+**Alexander Poletajev** · [Original thesis in German](Master%20Thesis.pdf) · [Routing](#routing) · [Build](#build) · [Results](docs/verification.md) · [Licence](NOTICE.md)
+
+![AmbVerb’s editor with the seventh-order meter showing all 64 channels](docs/AmbVerb.png)
+
+## Listen
+
+| Recording | What to listen for |
+| --- | --- |
+| [A 64-channel room in stereo · 11.5 s](docs/seventh-order.mp3) | Listen for the change at 4.5 s. A synthetic phrase first plays dry and then in *Bright hall*. Two virtual microphones at ±23° monitor the seventh-order field. |
+| [Take the room apart · 28 s](docs/paths-matched.mp3) | Listen to the direct sound, early reflections, late reverb and their sum. Each gets seven seconds. The quiet solos are raised for listening. [Hear the original balance](docs/paths.mp3). |
+| [One phrase, three distances · 9 s](docs/distance.mp3) | At 0, 3 and 6 s the same four notes play with Distance at 10%, 40% and 70%. The direct sound recedes while the reflected sound stays at the same level. |
+| [Stereo insert · 9 s](docs/ambverb.mp3) | Compare a direct reference with the stereo build at 4.5 s. Both halves use the same direct-path delay and playback gain. |
+
+To follow the sound by harmonic degree, open [the listening page](docs/index.html) locally after downloading the repository. In [Take the room apart](docs/index.html#paths), pick a signal path and switch the playback trims on or off. You can also [render the examples](Tests/HostRecall/README.md#render-the-listening-examples) from source. The stereo monitor is a directional downmix. It has no binaural processing.
 
 ## Routing
 
@@ -24,7 +39,7 @@ downstream for monitoring.
 | 6 | 49 | 64 |
 | 7 | 64 | 64 |
 
-The initial layout defaults to third order for existing sessions. Hosts vary
+The [earlier plug-in](https://github.com/AlexPoletajev/AmbVerb/tree/aa5040c5ce380c32c624a5b5030e6e1deeb7a660) processed third order only. This version defaults to that same order. Hosts vary
 in how they expose Ambisonic buses and which orders they allow. An arbitrary
 discrete bus with the same channel count is rejected. The VST3 integration
 test exercises the actual bundle at all seven orders.
@@ -90,6 +105,10 @@ curves represent the requested DC and Nyquist times. Intermediate curves
 use the mean loss per circuit from the actual delay lengths and one-pole
 responses. These are guides, especially at very short, dark settings.
 
+![The Bright hall impulse view, with direct, early and late paths](docs/Impulse.png)
+
+*Bright hall with both reverb trims at −12 dB. The [listening example](Tests/HostRecall/ListenHOA.cpp) uses different mix settings to make the individual paths easier to hear.*
+
 **Impulse** displays separate peak magnitudes for the direct, early and
 late paths, relative to a unit input. The probe excites the left channel
 in Stereo and the equivalent W + Y pair in HOA. The early display uses the
@@ -118,8 +137,7 @@ reads both the current JUCE parameter state and legacy `ParamAmbverb` XML.
 
 ## Build
 
-Use a C++17 toolchain, Git and CMake 3.22 or newer. CMake fetches JUCE 8.0.15
-on first configuration. For an existing JUCE checkout, configure with
+Use a C++17 toolchain, Git and CMake 3.22 or newer. The first configuration downloads JUCE 8.0.15 and verifies the archive’s SHA-256. The commands below assume a single-configuration Release build or a generator that supports `--config Release`. Use the root CMake project. The Projucer project and older generated files are historical. For an existing JUCE checkout, configure with
 `-DFETCHCONTENT_SOURCE_DIR_JUCE=/absolute/path/to/JUCE`.
 
 ```sh
@@ -135,8 +153,7 @@ the tests under `xvfb-run -a`.
 
 To start with a 64-channel bus, set `AMBVERB_DEFAULT_ORDER=7`. Values 1–7
 select the initial order and still allow the host to negotiate other orders.
-These examples use distinct product names and IDs for testing alongside the
-default plug-in.
+Keep separate build directories. The default keeps its original VST3 and AU identity, so use the named variants for side-by-side testing. For a new stereo directory the stereo option alone selects the IDs shown below. An existing CMake cache can retain earlier values.
 
 ```sh
 cmake -S . -B Build-HOA -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
@@ -195,22 +212,29 @@ ctest --test-dir Build-Stereo -C Release --output-on-failure
 
 `ctest` validates matrix files, checks the convolution engine against
 time-domain convolution and exercises the processor, editor and built VST3.
-The wrapper test opens and reopens the VST3 view. Processor tests check
-that all seven controls change both drawings while the time labels stay
-fixed. They also compare the probe against isolated audio paths and verify
-that enabling the path meter leaves those samples unchanged.
+The VST3 test creates the editor twice and checks the reported size and
+resize support. A separate [macOS check](Tests/HostRecall/exports.py)
+verifies the symbol list of each plug-in bundle. Processor tests exercise
+the room controls, compare impulse plots with the separate audio paths
+and check that the path meter leaves those samples unchanged.
 Native tests compare new degrees with a separate frequency-domain rotation
 calculation, check ACN routing, reset, variable block sizes, ringing tails
 and live room changes, and compare the third-order processor with the four
 committed 16-channel WAVs. The stereo build runs its own routing and smoke
 tests. See [the reference policy](Tests/ReferenceAudio/README.md).
 
+For a separate [VST3 recall check](Tests/HostRecall/README.md), I saved seven
+parameters, closed the host, then rendered the same impulses in a fresh
+process. All 15 comparisons within the standard, HOA and stereo builds
+produced identical Float32 audio. A sixteenth check restored a state from
+the earlier third-order build. A separate Ableton Live 11 Suite session exercised the stereo VST3. After reopening the Studio set, the rendered file was byte-identical. [Test details, limitations and real-time measurements](docs/verification.md) cover the difference between this session and the native test host.
+
 Run the benchmark or export real editor snapshots from a Release build.
 
 ```sh
 cmake --build Build --config Release --target AmbVerbRunDspBenchmark
 Build/AmbVerbDspBenchmark_artefacts/Release/AmbVerbDspBenchmark \
-  --order 7 --sample-rate 48000 --room 1700 --warmup 512 --blocks 384 \
+  --order 7 --sample-rate 48000 --room 1700 --warmup 512 --blocks 256 \
   --json Build/DspBenchmark/order-7.json
 Build/AmbVerbProcessorChecks_artefacts/Release/AmbVerbProcessorChecks \
   --snapshots Build/Previews
@@ -224,3 +248,29 @@ a signal. Set `--inputs 16` to exercise a partially populated bus. Compare
 like-for-like builds, hardware, room settings and warm-up lengths. Timings
 measure the processor alone with a settled room. Real host CPU load also
 depends on routing, automation, decoding and the rest of the session.
+
+## DSP benchmark
+
+Apple M1 Pro · macOS 26.5.2 · Release · 48 kHz · all inputs active. Each cell gives the median of three run averages in milliseconds, followed by the number of blocks that exceeded the audio deadline out of 768. These are elapsed times around the processor call on a shared machine.
+
+| Order | Channels | 128 samples · ms / late | 512 samples · ms / late | 1,024 samples · ms / late |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 4 | 0.024 / 0 | 0.097 / 0 | 0.193 / 0 |
+| 2 | 9 | 0.050 / 0 | 0.201 / 0 | 0.409 / 0 |
+| 3 | 16 | 0.090 / 0 | 0.365 / 0 | 0.732 / 0 |
+| 4 | 25 | 0.167 / 0 | 0.675 / 0 | 1.341 / 0 |
+| 5 | 36 | 0.296 / 0 | 1.195 / 0 | 2.348 / 0 |
+| 6 | 49 | 0.446 / 0 | 1.794 / 0 | 3.536 / 0 |
+| 7 | 64 | 0.640 / 0 | 2.580 / 0 | 5.076 / 3 |
+
+At seventh order the 1,024-sample buffer allows 21.33 ms. The longest call took 50.15 ms. In a separate [test with a running audio clock](docs/verification.md#time-budget), the same order also exceeded its deadline at smaller buffer sizes during room changes. Check the order, automation and decoder you plan to use under the load of an actual session.
+
+[Measured blocks by run](docs/steady.csv) · [Path meters active](docs/path-meter.csv) · [Room changes](docs/room-edits.csv) · [Methods](docs/verification.md#time-budget)
+
+## Research and code
+
+[Manipulation der Abstandswahrnehmung von virtuellen Schallquellen in Ambisonics-Systemen](Master%20Thesis.pdf) · Alexander Poletajev, Technische Universität Berlin, Fachgebiet Audiokommunikation, 30 June 2017.
+
+Chapter 2 develops the rotation filters and the feedback delay network. The current [early reflections](AmbVerb/Source/EarlyReflections.cpp), [late field](AmbVerb/Source/FeedbackDelayNetwork.cpp) and [processor](AmbVerb/Source/PluginProcessor.cpp) show how the implementation evolved. The thesis also describes a historical OSC controller and experimental configurations beyond the seven orders in this plug-in.
+
+[GNU AGPL version 3](LICENSE) for AmbVerb source. [Scope and third-party credits](NOTICE.md).

@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>AmbVerb · Listening room</title>
+<link rel="stylesheet" href="listening.css">
+<script src="levels.js" defer></script>
+<script src="listening.js" defer></script>
+</head>
+<body>
+<header><a href="#demo" class="brand"><svg aria-hidden="true" viewBox="0 0 42 42" width="38" height="38">
+<g stroke="currentColor" fill="none" stroke-width="1.25" transform="translate(21 21)">
+<ellipse rx="19" ry="8"/><ellipse rx="19" ry="8" transform="rotate(30)"/><ellipse rx="19" ry="8" transform="rotate(60)"/><ellipse rx="19" ry="8" transform="rotate(90)"/><ellipse rx="19" ry="8" transform="rotate(120)"/><ellipse rx="19" ry="8" transform="rotate(150)"/></g><circle cx="21" cy="21" r="3" fill="currentColor"/></svg>AmbVerb</a>
+<nav><a href="#paths">Hear the parts</a><a href="verification.md">Test notes</a><a href="../Master%20Thesis.pdf">Thesis ↗</a></nav></header>
+<main id="demo">
+<div class="intro">
+<p class="tag">Alexander Poletajev &nbsp;/&nbsp; Spatial audio</p>
+<h1>How far away<br>is the <i>same note?</i></h1>
+<p>Keep the room intact and turn down the sound that travels straight to the listener. How much does that change where you place the musician?</p>
+</div>
+<section class="desk" aria-labelledby="seven">
+<div class="panel-top"><span class="tag">01 &nbsp; / &nbsp; Native Ambisonics</span><span class="spec">7th order &nbsp;·&nbsp; 64 ch</span></div>
+<h2 id="seven">Inside a 64-channel room</h2>
+<p>The first phrase plays dry. At 4.5 seconds the same notes return in <em>Bright hall</em>. The stereo monitor listens through two virtual directional microphones at ±23°.</p>
+<div class="steps" id="marks"></div>
+<div class="playline"><audio controls preload="metadata" id="main-audio" src="seventh-order.mp3" aria-label="Dry field followed by Bright hall"></audio></div>
+<div class="labels"><b id="active-part">Dry reference</b><span id="time">0.00 s</span></div>
+<figure>
+<div class="chartHead"><span>Degree</span><span>Measured RMS · dBFS</span></div>
+<div class="axis">
+<div class="degrees" aria-hidden="true">0<br>1<br>2<br>3<br>4<br>5<br>6<br>7</div>
+<div class="plot">
+<canvas id="heat" width="1840" height="416" aria-label="Energy of the eight harmonic degrees before and after the reverb. The processed part extends into a longer tail."></canvas>
+<div id="cursor"></div>
+</div>
+</div>
+<div class="chartFoot"><span>0 s</span><span>4.5 s</span><span>11.5 s</span></div>
+<figcaption>Each row combines the channels of one spherical harmonic degree. Brighter cells carry more energy. Each cell covers 50 ms of the original field. The dry view includes the monitor’s gain and delay.</figcaption>
+</figure>
+</section>
+<section class="pair" aria-label="Stereo examples">
+<article>
+<p class="tag">02 &nbsp; / &nbsp; Stereo · Distance</p>
+<h2>Three distances</h2>
+<p>Follow the attack of the first note. The direct path drops from −4 to −16 to −28 dB. The tail is the same in all three renders.</p>
+<div class="steps" id="distances"></div>
+<audio controls preload="metadata" src="distance.mp3" aria-label="Three distances at ten, forty and seventy percent" id="distance-audio"></audio>
+</article>
+<article>
+<p class="tag">03 &nbsp; / &nbsp; Stereo · Insert</p>
+<h2>With and without the room</h2>
+<p>Hear the stereo build on a short phrase. The two passages share one playback gain. The dry reference includes the direct delay of 50 ms.</p>
+<div class="steps" id="stereo"></div>
+<audio controls preload="metadata" src="ambverb.mp3" aria-label="Direct sound and the processed stereo insert" id="stereo-audio"></audio>
+</article>
+</section>
+<section id="paths" aria-labelledby="pathTitle">
+<div><p class="tag">04 &nbsp; / &nbsp; Seventh order · Bright hall</p>
+<h2 id="pathTitle">Take the room apart</h2>
+<p>Start with the early reflections. You can still pick out individual notes. Switch to the late tail to hear how their edges dissolve. The early path is very quiet in the mix. Level matching makes it easier to hear. Switch it off for the original balance.</p>
+<label class="solo"><input id="balance" type="checkbox" checked autocomplete="off"> Level-match the solo paths</label>
+<audio id="layers" controls preload="metadata" src="paths-matched.mp3" aria-label="Direct, early reflections, late reverb and the full mix"></audio>
+<p class="small" id="now" aria-live="polite">Start anywhere. Playback continues into the next row.</p></div>
+<figure><div id="rows"></div><figcaption>Stereo peaks in 25 ms windows on a shared −60 to 0 dB scale relative to the original maximum. Trims apply only to playback of the solos. Choose a row to hear it from the start.</figcaption></figure>
+</section>
+<section id="editor">
+<p class="tag">05 &nbsp; / &nbsp; Signal path</p>
+<h2>One plug-in, seven orders</h2>
+<div class="detail">
+<div><p>AmbVerb follows a matching pair of ACN/SN3D buses. Frequency-dependent rotations produce the early reflections. A feedback delay network produces the late field.</p>
+<label for="order">Explore the channel layout</label>
+<select id="order" aria-label="Ambisonic order"><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option><option>6</option><option selected>7</option></select>
+<p class="spec" id="summary" aria-live="polite"></p>
+<div class="channels" id="channel-map" aria-hidden="true"></div>
+<p class="small">The diagram counts channels for the selected order. The screenshot and the recording above stay at order 7. Use a decoder downstream of the native plug-in.</p></div>
+<figure>
+<img id="plugin-screen" src="AmbVerb.png" width="1000" height="640" loading="lazy" alt="AmbVerb editor on a 64-channel bus with Studio selected">
+<div class="steps" id="views"><button type="button" aria-pressed="true">Decay · Studio</button><button type="button" aria-pressed="false">Impulse · Bright hall</button></div>
+<figcaption id="screen-note" aria-live="polite">Studio at 48 kHz. The green circle and the purple diamond set the two decay targets. Drag the room wall in the plug-in to change the delay.</figcaption>
+<p class="small"><a href="Reflexionen.html" hreflang="de">Explore early reflections in stereo (German)</a> and compare the current filter with an uncapped calculation.</p>
+</figure>
+</div></section>
+</main>
+<footer><span>AmbVerb &nbsp; / &nbsp; Alexander Poletajev</span><a href="../README.md">Build from source ↗</a><a href="../Tests/HostRecall/README.md">Make the demos ↗</a></footer>
+</body></html>

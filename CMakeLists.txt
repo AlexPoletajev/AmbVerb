@@ -9,11 +9,14 @@ endif()
 
 include(FetchContent)
 
+if (POLICY CMP0135)
+    cmake_policy(SET CMP0135 NEW)
+endif()
 FetchContent_Declare(
     JUCE
-    GIT_REPOSITORY https://github.com/juce-framework/JUCE.git
-    GIT_TAG 8.0.15
-    GIT_SHALLOW TRUE
+    URL https://github.com/juce-framework/JUCE/archive/refs/tags/8.0.15.tar.gz
+    URL_HASH SHA256=0eafd736286c6e7bb6958d79fce18d42cb654b8e231890d327b7cece379bd156
+    TLS_VERIFY TRUE
 )
 
 FetchContent_MakeAvailable(JUCE)
@@ -28,10 +31,37 @@ set(AMBVERB_DEFAULT_ORDER 3 CACHE STRING "Initial native Ambisonics bus order (1
 if (NOT AMBVERB_DEFAULT_ORDER MATCHES "^[1-7]$")
     message(FATAL_ERROR "AMBVERB_DEFAULT_ORDER must be an integer from 1 to 7")
 endif()
-set(AMBVERB_PRODUCT_NAME "AmbVerb" CACHE STRING "Displayed plug-in product name")
-set(AMBVERB_BUNDLE_ID "com.alexanderpoletajev.ambverb"
-    CACHE STRING "Plug-in bundle identifier")
-set(AMBVERB_PLUGIN_CODE "S0i0" CACHE STRING "Four-character plug-in code")
+# New stereo builds should be usable alongside the original third-order plug-in.
+# Preserve explicit overrides and warn about directories carrying old cache values.
+if (AMBVERB_STEREO_COMPATIBILITY)
+    set(AMBVERB_PRODUCT_NAME "AmbVerb Stereo" CACHE STRING "Displayed plug-in product name")
+    set(AMBVERB_BUNDLE_ID "com.alexanderpoletajev.ambverb.stereo" CACHE STRING "Plug-in bundle identifier")
+    set(AMBVERB_PLUGIN_CODE "AvSt" CACHE STRING "Four-character plug-in code")
+    if (AMBVERB_PLUGIN_CODE STREQUAL "S0i0" OR
+        AMBVERB_BUNDLE_ID STREQUAL "com.alexanderpoletajev.ambverb" OR
+        AMBVERB_PRODUCT_NAME STREQUAL "AmbVerb")
+        message(WARNING "Stereo build shares an identifier with native AmbVerb. Use a fresh build directory for side-by-side testing.")
+    endif()
+else()
+    set(AMBVERB_PRODUCT_NAME "AmbVerb" CACHE STRING "Displayed plug-in product name")
+    set(AMBVERB_BUNDLE_ID "com.alexanderpoletajev.ambverb" CACHE STRING "Plug-in bundle identifier")
+    set(AMBVERB_PLUGIN_CODE "S0i0" CACHE STRING "Four-character plug-in code")
+    if (AMBVERB_PLUGIN_CODE STREQUAL "AvSt" OR
+        AMBVERB_BUNDLE_ID STREQUAL "com.alexanderpoletajev.ambverb.stereo" OR
+        AMBVERB_PRODUCT_NAME STREQUAL "AmbVerb Stereo")
+        message(WARNING "Native build shares an identifier with AmbVerb Stereo. Use a fresh build directory for side-by-side testing.")
+    endif()
+endif()
+
+# Preserve the existing native LV2 identity and keep separately named builds distinct.
+if (NOT AMBVERB_PLUGIN_CODE MATCHES "^[A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9]$")
+    message(FATAL_ERROR "AMBVERB_PLUGIN_CODE must contain four ASCII letters or digits")
+endif()
+set(AMBVERB_LV2_URI "https://github.com/AlexPoletajev/AmbVerb")
+if (NOT AMBVERB_PLUGIN_CODE STREQUAL "S0i0")
+    string(APPEND AMBVERB_LV2_URI "/plugins/${AMBVERB_PLUGIN_CODE}")
+endif()
+message(STATUS "AmbVerb identity: ${AMBVERB_PRODUCT_NAME} | ${AMBVERB_BUNDLE_ID} | ${AMBVERB_PLUGIN_CODE} | ${AMBVERB_LV2_URI}")
 
 set(AMBVERB_FORMATS VST3 Standalone)
 
@@ -55,7 +85,7 @@ juce_add_plugin(AmbVerb
     BUNDLE_ID "${AMBVERB_BUNDLE_ID}"
     PLUGIN_MANUFACTURER_CODE Manu
     PLUGIN_CODE "${AMBVERB_PLUGIN_CODE}"
-    LV2URI "https://github.com/AlexPoletajev/AmbVerb"
+    LV2URI "${AMBVERB_LV2_URI}"
     FORMATS ${AMBVERB_FORMATS}
     PRODUCT_NAME "${AMBVERB_PRODUCT_NAME}"
     IS_SYNTH FALSE

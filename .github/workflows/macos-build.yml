@@ -5,13 +5,18 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: macos-latest
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Configure
         run: cmake -S . -B Build -G Xcode -DBUILD_TESTING=ON
@@ -22,6 +27,9 @@ jobs:
           --target AmbVerb_Standalone AmbVerb_VST3 AmbVerb_AU
           AmbVerbAudioRegression AmbVerbPartitionedConvolutionTest AmbVerbProcessorChecks AmbVerbVst3HostTest
 
+      - name: Check public symbols of the VST3 and Audio Unit
+        run: python3 Tests/HostRecall/exports.py Build
+
       - name: Run tests
         run: ctest --test-dir Build -C Release --output-on-failure
 
@@ -30,7 +38,7 @@ jobs:
 
       - name: Upload audio regression artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ambverb-audio-regression-${{ github.sha }}
           path: Build/AudioRegression/
@@ -39,7 +47,7 @@ jobs:
 
       - name: Upload DSP benchmark
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ambverb-dsp-benchmark-${{ github.sha }}
           path: Build/DspBenchmark/
