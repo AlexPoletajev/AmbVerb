@@ -27,6 +27,14 @@ set(AMBVERB_MATRIX_DIR "${CMAKE_CURRENT_SOURCE_DIR}/AmbVerb/RotationMatrices")
 option(AMBVERB_STEREO_COMPATIBILITY
     "Expose a stereo bus and encode/decode it around the 16-channel DSP core"
     OFF)
+set(AMBVERB_DSP_WORKERS 0 CACHE STRING "Convolution workers per seventh-order room on macOS (0, 1 or 2)")
+set_property(CACHE AMBVERB_DSP_WORKERS PROPERTY STRINGS 0 1 2)
+if (NOT AMBVERB_DSP_WORKERS MATCHES "^[0-2]$")
+    message(FATAL_ERROR "AMBVERB_DSP_WORKERS must be 0, 1 or 2")
+endif()
+if (AMBVERB_DSP_WORKERS AND (NOT CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR AMBVERB_STEREO_COMPATIBILITY))
+    message(FATAL_ERROR "Convolution workers require the native macOS build")
+endif()
 set(AMBVERB_DEFAULT_ORDER 3 CACHE STRING "Initial native Ambisonics bus order (1-7)")
 if (NOT AMBVERB_DEFAULT_ORDER MATCHES "^[1-7]$")
     message(FATAL_ERROR "AMBVERB_DEFAULT_ORDER must be an integer from 1 to 7")
@@ -109,6 +117,16 @@ if (APPLE)
         "LINKER:-exported_symbol,_JuceAUFactory")
 endif()
 
+# JUCE checks the bundle before generating moduleinfo.json. A fresh
+# non-Xcode build needs another check after the resource is in place.
+if (CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND NOT CMAKE_GENERATOR STREQUAL "Xcode")
+    add_custom_command(TARGET AmbVerb_VST3 POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" "-Dsrc=$<TARGET_BUNDLE_DIR:AmbVerb_VST3>"
+            -P "${JUCE_CMAKE_UTILS_DIR}/checkBundleSigning.cmake"
+        COMMAND /usr/bin/codesign --verify --strict "$<TARGET_BUNDLE_DIR:AmbVerb_VST3>"
+        VERBATIM)
+endif()
+
 juce_generate_juce_header(AmbVerb)
 
 target_sources(AmbVerb
@@ -144,6 +162,10 @@ target_compile_definitions(AmbVerb
 
 if (AMBVERB_STEREO_COMPATIBILITY)
     target_compile_definitions(AmbVerb PUBLIC AMBVERB_STEREO_COMPATIBILITY=1)
+endif()
+
+if (AMBVERB_DSP_WORKERS)
+    target_compile_definitions(AmbVerb PUBLIC AMBVERB_DSP_WORKERS=${AMBVERB_DSP_WORKERS})
 endif()
 
 target_link_libraries(AmbVerb
@@ -224,6 +246,13 @@ if (BUILD_TESTING)
             JUCE_WEB_BROWSER=0
             JUCE_USE_CURL=0
     )
+
+    # This standalone test also exercises worker stalls and teardown in
+    # the standard macOS test build, independently of the plug-in setting.
+    if (CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+        target_compile_definitions(AmbVerbPartitionedConvolutionTest PRIVATE
+            AMBVERB_DSP_WORKERS=2 AMBVERB_PARALLEL_TEST=1)
+    endif()
 
     target_link_libraries(AmbVerbPartitionedConvolutionTest
         PRIVATE

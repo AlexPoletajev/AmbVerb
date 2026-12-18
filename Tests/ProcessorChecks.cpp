@@ -1,12 +1,14 @@
 #include "PluginProcessor.h"
 #include "ResponseView.hpp"
 #if !defined(AMBVERB_STEREO_COMPATIBILITY)
+ #include "FeedbackDelayNetwork.hpp"
  #include "RotationResponse.hpp"
 #endif
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <iostream>
 #include <stdexcept>
 
@@ -232,6 +234,49 @@ void checkEarly(int order)
               << " channels in its degree, block error " << error << '\n';
 }
 
+// Blocks shorter than 64 keep the sample-by-sample feedback path. Compare
+// it with full and partial blocks through wraparounds and a ringing tail.
+void checkFeedbackBlocks()
+{
+    juce::ScopedNoDenormals noDenormals;
+    for (const int channels : { 36, 49, 64 }) {
+        const double rate = channels == 36 ? 8000.0 : (channels == 49 ? 96000.0 : 48000.0);
+        const float room = channels == 36 ? 1000.0f : (channels == 49 ? 2000.0f : 1637.0f);
+        FDN network(channels, rate, room, 3.2f, 0.62f);
+        constexpr int length = 24001;
+        Audio input(1, length), scalar(channels, length), grouped(channels, length);
+        juce::Random random(7931);
+        for (int i = 0; i < length; ++i)
+            input.setSample(0, i, i < 14500 ? (random.nextFloat() - 0.5f) * 0.2f : 0.0f);
+        const auto run = [&](Audio& result, bool small) {
+            constexpr std::array<int, 7> pattern { 64, 128, 1, 251, 1024, 97, 63 };
+            size_t index = 0;
+            for (int offset = 0; offset < length;) {
+                const int n = std::min(length - offset, small ? 31 : pattern[index++ % pattern.size()]);
+                std::array<float*, MaxAmbisonicsChannels> pointers {};
+                for (int ch = 0; ch < channels; ++ch)
+                    pointers[static_cast<size_t>(ch)] = result.getWritePointer(ch, offset);
+                network.process(input.getReadPointer(0, offset), pointers.data(), n);
+                offset += n;
+            }
+        };
+        run(scalar, true);
+        network.reset();
+        run(grouped, false);
+        for (int ch = 0; ch < channels; ++ch) {
+            const auto* a = scalar.getReadPointer(ch);
+            const auto* b = grouped.getReadPointer(ch);
+            for (int i = 0; i < length; ++i) {
+                if (!std::isfinite(a[i]) || !std::isfinite(b[i]) || std::abs(a[i] - b[i]) > 1.0e-6f)
+                    throw std::runtime_error("FDN feedback depends on callback size");
+            }
+           #if JUCE_MAC && defined(__aarch64__)
+            require(std::memcmp(a, b, length * sizeof(float)) == 0, "FDN feedback was not bit-identical");
+           #endif
+        }
+    }
+}
+
 void checkLate(int order)
 {
     Processor processor;
@@ -270,6 +315,51 @@ void checkLate(int order)
     require(maxCorrelation < 0.5, "Repeated or nearly identical FDN outputs");
 }
 #endif
+
+// Continuously changing the target used to discard every finished
+// design. Observe the actual dry delay while edits are still arriving.
+void checkMovingRoom(int order)
+{
+    Processor processor;
+    selectLayout(processor, order);
+    constexpr int blockSize = 128;
+    set(processor, ParameterIDs::reverbVolume, 0.0f);
+    set(processor, ParameterIDs::distance, 0.0f);
+    set(processor, ParameterIDs::roomSize, 1000.0f);
+    processor.prepareToPlay(48000.0, blockSize);
+
+    juce::MidiBuffer midi;
+    Audio block(processor.getTotalNumInputChannels(), blockSize);
+    const auto run = [&] {
+        block.clear();
+        block.setSample(0, 0, 0.25f);
+        processor.processBlock(block, midi);
+    };
+    for (int i = 0; i < 50; ++i)
+        run();
+    constexpr int original = 2400 % blockSize;
+    require(block.getSample(0, original) > 0.24f, "Missing initial delay");
+    auto start = juce::Time::getMillisecondCounterHiRes();
+    for (int i = 0; ; ++i) {
+        // Keep all possible offsets distinct from the original position.
+        set(processor, ParameterIDs::roomSize, 1500.0f + static_cast<float>(i % 12));
+        run();
+        if (block.getSample(0, original) < 0.1f && block.getMagnitude(0, 0, blockSize) > 0.1f)
+            break;
+        require(juce::Time::getMillisecondCounterHiRes() - start < 10000.0,
+                "No room reached the output during continuous automation");
+        juce::Thread::sleep(1);
+    }
+    set(processor, ParameterIDs::roomSize, 1800.0f);
+    start = juce::Time::getMillisecondCounterHiRes();
+    do {
+        juce::Thread::sleep(1);
+        run();
+        require(juce::Time::getMillisecondCounterHiRes() - start < 10000.0,
+                "Room sweep did not settle");
+    } while (processor.isRoomChanging());
+    require(block.getSample(0, 4400 % blockSize) > 0.24f, "Wrong final delay after sweep");
+}
 
 void checkTransition(int order)
 {
@@ -746,17 +836,20 @@ int main(int argc, char** argv)
         checkProbe(0);
         checkDirect(0);
         checkTransition(0);
+        checkMovingRoom(0);
         checkExtremes(0);
         checkDecayEdit(0);
         checkEditor(0, snapshots);
        #else
         rotation_test::check();
         checkReflectionWindows();
+        checkFeedbackBlocks();
         checkEarlyTransition();
         checkProbe(7);
         checkEditor(3, snapshots);
         checkEditor(7, snapshots);
         checkTransition(7);
+        checkMovingRoom(7);
         checkExtremes(7);
         checkDecayEdit(7);
         for (int order = MinAmbisonicsOrder; order <= MaxAmbisonicsOrder; ++order) {

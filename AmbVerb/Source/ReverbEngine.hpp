@@ -22,14 +22,17 @@ class ReverbEngine
 {
 public:
     ReverbEngine(RoomSettings room, int channels, double sampleRate,
-                 std::shared_ptr<const ScheduledConvolution::Filters> filters)
+                 std::shared_ptr<const ScheduledConvolution::Filters> filters, int workers = 0)
         : settings(room), onset(wetOnset(room.size)),
-          output(channels, MaxChunkSize), early(std::make_unique<ScheduledConvolution>(std::move(filters))),
-          late(channels, sampleRate, room.size, room.decay, room.ratio),
+          output(channels, MaxChunkSize), early(std::make_unique<ScheduledConvolution>(
+              std::move(filters), workers >= 1)),
+          late(channels, sampleRate, room.size, room.decay, room.ratio, workers >= 2),
           earlyOutput(channels, MaxChunkSize), directHistory(channels, DelayBufferSize),
           earlyHistory(channels, DelayBufferSize)
     {
         jassert(onset >= early->latency());
+        output.clear();
+        earlyOutput.clear();
         directHistory.clear();
         earlyHistory.clear();
     }
@@ -82,18 +85,32 @@ public:
         const int earlyDelay = onset - early->latency();
         const double gain = late.dampingGain(), pole = late.dampingPole();
 
+        // The entire chunk fits alongside the delayed reads. Dampen before
+        // mixing so the split transition can reuse earlyOutput as scratch.
+        const auto* const* raw = rawOutput.getArrayOfReadPointers();
+        auto* const* damped = earlyHistory.getArrayOfWritePointers();
+        ambverb::dsp::forChannelGroups(output.getNumChannels(), [&](size_t base, auto width) {
+            constexpr size_t count = decltype(width)::value;
+            std::array<float, count> levels;
+            std::copy_n(previous.data() + base, count, levels.data());
+            for (int i = 0; i < samples; ++i) {
+                const int pos = (writePosition + i) & mask;
+                for (size_t j = 0; j < count; ++j) {
+                    levels[j] = static_cast<float>(raw[base + j][i] * gain + levels[j] * pole);
+                    damped[base + j][pos] = levels[j];
+                }
+            }
+            std::copy_n(levels.data(), count, previous.data() + base);
+        });
+
         for (int ch = 0; ch < output.getNumChannels(); ++ch) {
             auto* direct = directHistory.getWritePointer(ch);
-            auto* reflections = earlyHistory.getWritePointer(ch);
-            const auto* raw = rawOutput.getReadPointer(ch);
+            const auto* reflections = earlyHistory.getReadPointer(ch);
             auto* result = output.getWritePointer(ch);
             auto* split = splitInput != nullptr ? earlyOutput.getWritePointer(ch) : nullptr;
-            float level = previous[static_cast<size_t>(ch)];
             for (int i = 0; i < samples; ++i) {
                 const int pos = writePosition + i;
-                level = static_cast<float>(raw[i] * gain + level * pole);
                 direct[pos & mask] = input[ch][i];
-                reflections[pos & mask] = level;
                 const float wet = reflections[(pos + DelayBufferSize - earlyDelay) & mask] * gains[1][i];
                 if (split != nullptr)
                     split[i] = wet;
@@ -113,7 +130,6 @@ public:
                 result[i] = direct[(pos + DelayBufferSize - directDelay) & mask] * gains[0][i]
                     + (split != nullptr ? 0.0f : wet) + result[i] * gains[2][i];
             }
-            previous[static_cast<size_t>(ch)] = level;
         }
         writePosition = (writePosition + samples) & mask;
     }

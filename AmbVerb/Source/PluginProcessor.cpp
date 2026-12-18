@@ -19,12 +19,14 @@ public:
     Renderer(AmbVerbAudioProcessor& owner, int order, double rate)
         : Thread("AmbVerb room"), processor(owner), processingOrder(order),
           channels(channelCountForOrder(order)), sampleRate(rate),
+          workers(order == MaxAmbisonicsOrder && !owner.isNonRealtime() ? AMBVERB_DSP_WORKERS : 0),
           fadeLength(static_cast<int>(0.06 * rate)), inputFade(static_cast<int>(0.005 * rate)),
           input(channels, MaxChunkSize), splitBuffer(channels, MaxChunkSize),
           gains(3, MaxChunkSize), lastBuilt(readRoom()), active(build(lastBuilt))
     {
         initialiseGains();
-        startThread(juce::Thread::Priority::low);
+        // Do not starve structural edits under sustained worker load.
+        startThread(workers > 0 ? Priority::normal : Priority::low);
     }
 
     ~Renderer() override { stopThread(-1); }
@@ -41,7 +43,15 @@ public:
 
     void process(juce::AudioBuffer<float>& buffer) noexcept
     {
-        acceptRoom();
+        const auto requested = readRoom();
+        if (!(requested == previousRequest)) {
+            previousRequest = requested;
+            editCount.fetch_add(1, std::memory_order_relaxed);
+            samplesSinceEdit = 0;
+        }
+        acceptRoom(requested);
+        if (samplesSinceEdit < inputFade)
+            samplesSinceEdit += buffer.getNumSamples();
         const auto targets = readGains();
         const bool monitoring = processor.meterUsers.load(std::memory_order_relaxed) > 0;
         std::array<float, 3> activity {};
@@ -161,13 +171,15 @@ private:
 
     std::unique_ptr<ReverbEngine> build(RoomSettings settings)
     {
-        auto filters = designEarlyReflections(processingOrder, reflectionSpacing(settings.size));
-        return std::make_unique<ReverbEngine>(settings, channels, sampleRate, std::move(filters));
+        auto filters = designEarlyReflections(processingOrder, reflectionSpacing(settings.size),
+                                              workers > 0);
+        return std::make_unique<ReverbEngine>(settings, channels, sampleRate, std::move(filters), workers);
     }
 
     void run() override
     {
         while (!threadShouldExit()) {
+            const auto revision = editCount.load(std::memory_order_relaxed);
             wait(20);
             if (threadShouldExit())
                 break;
@@ -183,17 +195,27 @@ private:
             if (room == lastBuilt)
                 continue;
 
+            // Parallel design can outrun the crossfade. During a sweep,
+            // let the audio thread consume the waiting room first. After
+            // motion stops, always replace a stale design with the target.
+            if (workers > 0 && ready.load(std::memory_order_acquire)
+                && editCount.load(std::memory_order_relaxed) - revision >= 3)
+                continue;
+
             auto designed = build(room);
-            if (threadShouldExit() || !(room == readRoom()))
-                continue; // An edit superseded this room during filter design.
+            if (threadShouldExit())
+                return;
+            // Publish at most one snapshot. The audio thread distinguishes a
+            // superseded single edit from a sweep that outpaces filter design.
             lastBuilt = room;
             const juce::SpinLock::ScopedLockType guard(exchangeLock);
+            pendingRevision = revision;
             pending.swap(designed);
             ready.store(true, std::memory_order_release);
         }
     }
 
-    void acceptRoom() noexcept
+    void acceptRoom(RoomSettings requested) noexcept
     {
         if (fading || (!replacement && !ready.load(std::memory_order_acquire)))
             return;
@@ -205,8 +227,16 @@ private:
 
             // Only the worker frees old or superseded rooms during playback.
             retired.swap(replacement);
-            if (!pending || !(pending->settings == readRoom()))
+            if (!pending)
                 return;
+            if (!(pending->settings == requested)) {
+                // During continuous motion, crossfade to the latest completed
+                // room instead of starving until the gesture stops. Once the
+                // control settles, only its exact target is eligible.
+                const auto edits = editCount.load(std::memory_order_relaxed) - pendingRevision;
+                if (edits < 3 || samplesSinceEdit >= inputFade || active->settings == requested)
+                    return;
+            }
             replacement.swap(pending);
             ready.store(false, std::memory_order_release);
         }
@@ -256,11 +286,15 @@ private:
     AmbVerbAudioProcessor& processor;
     const int processingOrder, channels;
     const double sampleRate;
-    const int fadeLength, inputFade;
+    const int workers, fadeLength, inputFade;
     juce::AudioBuffer<float> input, splitBuffer, gains;
     std::array<float, MaxChunkSize> inputRamp {}, mixRamp {}, tailRamp {};
     std::array<juce::SmoothedValue<float>, 3> levels;
 
+    RoomSettings previousRequest {};
+    int samplesSinceEdit = 0;
+    std::atomic<unsigned> editCount { 0 };
+    unsigned pendingRevision = 0; // protected by exchangeLock
     RoomSettings lastBuilt;
     std::unique_ptr<ReverbEngine> active, replacement;
     int transitionPosition = 0;

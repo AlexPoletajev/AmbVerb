@@ -74,3 +74,59 @@ Build-Recall/RoomEdits_artefacts/Release/RoomEdits \
 [exports.py](exports.py) compares the exported symbols with the format entry points on macOS. A host and a plug-in can each link their own copy of JUCE. The plug-in must keep its internal symbols private. An earlier build passed the audio checks but aborted while the VST3 controller was creating a slider. The current [VST3 test](../Vst3HostMain.cpp) creates and destroys the editor twice before exercising the audio buses.
 
 The [AU probe](AudioUnit.cpp) registers one component inside its own process. It reports advertised layouts, explicitly requests each layout, checks the direct impulse and looks for a finite ringing tail on every channel. It makes no system installation. The [room-edit probe](RoomEdits.cpp) measures paced calls and can take several minutes if repeated. See [measurements and limitations](../../docs/verification.md#time-budget).
+
+## Seventh-order automation and null test
+
+Build `RoomEdits` as above. Set `BEFORE` and `AFTER` to the absolute paths of the two native VST3 bundles and use the same host executable for both.
+
+```sh
+probe=Build-Recall/RoomEdits_artefacts/Release/RoomEdits
+"$probe" "$BEFORE" 15 --rt
+"$probe" "$AFTER" 15 --rt
+"$probe" "$BEFORE" --capture Build-Recall/before.f32
+"$probe" "$AFTER" --capture Build-Recall/after.f32
+cmp Build-Recall/before.f32 Build-Recall/after.f32
+"$probe" "$BEFORE" --transitions Build-Recall/abefore.f32
+"$probe" "$AFTER" --transitions Build-Recall/aafter.f32
+cmp Build-Recall/abefore.f32 Build-Recall/aafter.f32
+```
+
+A duration in seconds selects 48 kHz, 128 frames and 64 active inputs. Each case runs for that duration and omits the first third of a second. With `--rt`, the test starts a JUCE realtime thread on macOS and waits for each absolute Mach timer deadline. Failure to acquire the requested scheduling policy fails the test. For a longer test of one condition, put its name after the flag, such as `90 --rt sweep`. Omit the flag for ordinary scheduling. Neither mode opens an audio device.
+
+- **static** holds Room Size at 1637 samples.
+- **decay** and **room** change T60 or spacing respectively every half second.
+- **combined** moves all four mix parameters every block and changes size, T60 and HF ratio every 250 ms, crossing the FFT partition boundary.
+- **sweep** sends all seven parameters every block. The independent room worker can combine many events into one design.
+- **tracking** isolates the direct path. A periodic impulse reveals motion through the dominant delay modulo 128. The probe counts distinct offsets during motion and holds 1800 samples for the last second. The expected final offset is 48. Several rooms can share an offset.
+- **steps** uses the direct path with the same 250 ms room, decay and ratio changes as **combined**. The expected impulse offsets for 1460 and 1760 samples are 94 and 76. From the second change onward it checks the last block of each interval. It reports both the number matching the requested offset and how often that offset changed from the previous observation. A room stuck on one target could otherwise match every other request.
+
+Durations are in microseconds. `over_budget` counts calls whose elapsed time exceeded one block. `cpu_over_budget` measures the calling thread only. `finish_late` counts completions after the scheduled end of the block, including wake-up delays, input copies and control delivery. `start_after_deadline` counts the subset already late before calling the plug-in, including any backlog from earlier blocks. `mean` is the elapsed mean of the calls. `process_cpu_mean` divides the change in the process CPU clock over the measured interval by the number of blocks. It includes all plug-in threads, the host and the test checks. It is an estimate of total work per block, even when some work overlaps. Concurrent system activity can affect these measurements.
+
+Capture is a separate check. By default it runs as fast as possible. Append `--paced` after the output path to give the workers one normal block interval between calls, as in `--capture Build-Recall/paced.f32 --paced`. The host keeps the default realtime processing mode so the optional workers can run. It uses seven fixed sizes including 1499 and 1500, deterministic noise followed by silence, changing gains and 640 blocks per room. It writes 140 MiB of Float32 data per build to a new file. Rooms are independently prepared because asynchronous structural transitions depend on wall-clock timing.
+
+The separate 20 MiB transition capture switches from 1637 to 1460 samples and back at blocks 128 and 320. A 900 ms pause after each delivery gives both builds time to prepare the room before the next callback. The pauses sit outside audio processing. To give both builds more time, pass a duration in milliseconds after each output path, for example `--transitions Build-Recall/abefore.f32 4000`. If the machine cannot finish a design in that time the crossfades may begin at different block indices. This comparison checks the signal when transitions align. It cannot certify identical timing during free-running automation.
+
+### Paired same-thread comparison
+
+To compare the two VST3s on identical input without writing audio files, build the optional [PairedRooms](PairedRooms.cpp) target in the same host project. Use the absolute paths of the two bundles.
+
+```sh
+cmake --build Build-Recall --config Release --target PairedRooms --parallel 3
+Build-Recall/PairedRooms_artefacts/Release/PairedRooms "$BEFORE" "$AFTER"
+```
+
+At 48 kHz with 128 samples, the host prepares each of seven room sizes independently. It sends identical 64-channel noise and gain moves to both instances, alternating which instance goes first on the same thread. It compares all 1,536 blocks in each room byte for byte and fails on non-finite output. The first 256 blocks warm up the filters, the middle 1,024 provide the timing means and the last 256 contain silence at the input to exercise the tail. Only the calls to the plug-ins are timed. Both instances share one pacing interval and use ordinary scheduling. Use the single-instance `RoomEdits` tests above for deadline measurements.
+
+### Core Audio callback test
+
+The optional macOS [CoreAudioClock](CoreAudioClock.cpp) host runs the native 64-channel VST3 from a Core Audio output callback. It needs an existing, idle **BlackHole 2ch** virtual device at 48 kHz with 128 or 512 frames. It refuses the default input, default output and system output. The explicit `--blackhole-128` flag allows a temporary buffer request on that device. The host checks the frame count at every call and restores and verifies the previous buffer setting at shutdown. It leaves device selection and sample rate alone. The test audio unit runs in output-only mode. The virtual output receives zeros, with the VST3 signal generated and checked internally.
+
+```sh
+cmake --build Build-Recall --config Release --target CoreAudioClock --parallel 3
+clock_probe=Build-Recall/CoreAudioClock_artefacts/Release/CoreAudioClock
+"$clock_probe" - 30 control --blackhole-128
+"$clock_probe" "$AFTER" 30 combined --blackhole-128
+"$clock_probe" "$AFTER" 30 sweep --blackhole-128
+```
+
+The duration in seconds follows a one-second warm-up. `combined` and `sweep` use the same seven control moves as the paced test above. The `control` run just copies and checks the signal without loading a VST3. The CSV row for `plugin` times the VST3 call. The `thread_cpu` row measures the CPU time spent by the calling thread during that call. The `total` row also includes clearing the output, generating input, sending controls and checking every channel for non-finite values. The rows for a given run describe the same callbacks. `discontinuities` counts changes in the Core Audio sample clock other than 128 frames. `delta_frames` sums those signed deviations. `missing_stamps` counts callbacks without a sample-time stamp and `active_blocks` counts non-silent VST3 results. A continuous virtual clock cannot establish audible performance with a physical interface, host mixer or decoder.

@@ -21,7 +21,7 @@ public:
     // Pure coefficients, also used to draw the frequency-dependent decay.
     static Design design(int numLines, double sampleRate, float roomSize, float t60, float ratio);
 
-    FDN(int channels, double sampleRate, float roomSize, float t60, float ratio);
+    FDN(int channels, double sampleRate, float roomSize, float t60, float ratio, bool parallel = false);
     void reset() noexcept;
     void copyTailFrom(const FDN& source) noexcept;
     void process(const float* w, float* const* output, int samples) noexcept;
@@ -40,8 +40,9 @@ private:
 
     template <int count>
     void renderNetwork(const float* w, float* const* output, int samples) noexcept;
+    void renderBlock(const float* w, float* const* output, int offset) noexcept;
     void render(const float* w, float* const* output, int samples) noexcept;
-    void designCorrection(float roomSize);
+    void designCorrection(float roomSize, bool parallel);
 
     const int numChannels, numLines;
     std::array<Line, MaxAmbisonicsChannels> lines;
@@ -50,4 +51,7 @@ private:
     std::array<float, MaxChunkSize> delayed {};
     size_t historyPos = 0;
     juce::AudioBuffer<float> correctionOutput;
+    static constexpr int blockLines = 64, blockLength = 64;
+    // Keep this workspace off the audio stack.
+    alignas(64) float taps[blockLines][blockLength] {};
 };

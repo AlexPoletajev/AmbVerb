@@ -11,6 +11,9 @@
 
 #include <array>
 #include <cmath>
+#if AMBVERB_DSP_WORKERS > 0
+ #include <future>
+#endif
 #include <limits>
 #include <locale>
 #include <mutex>
@@ -209,7 +212,7 @@ void addDegree(int degree, int q, Emit&& emit)
 }
 }
 
-std::shared_ptr<const ScheduledConvolution::Filters> designEarlyReflections(int order, int q)
+std::shared_ptr<const ScheduledConvolution::Filters> designEarlyReflections(int order, int q, bool parallel)
 {
     if (order < MinAmbisonicsOrder || order > MaxAmbisonicsOrder || q < Qmin || q > Qmax)
         throw std::invalid_argument("Unsupported AmbVerb order or reflection spacing");
@@ -228,13 +231,37 @@ std::shared_ptr<const ScheduledConvolution::Filters> designEarlyReflections(int 
     }
 
     const int channels = channelCountForOrder(order);
-    auto filters = std::make_shared<ScheduledConvolution::Filters>(
-        channels, channels, earlyPartitionSize(q), earlyWorkWindow(q));
-    juce::dsp::FFT designFft(filters->fftOrder());
-    for (int degree = 0; degree <= order; ++degree)
-        addDegree(degree, q, [&](int input, int output, const std::vector<float>& impulse) {
-            filters->addRoute(input, output, impulse, designFft);
-        });
+    using Filters = ScheduledConvolution::Filters;
+    const auto design = [channels, q](int first, int last) {
+        auto result = std::make_shared<Filters>(
+            channels, channels, earlyPartitionSize(q), earlyWorkWindow(q));
+        juce::dsp::FFT fft(result->fftOrder());
+        for (int degree = first; degree <= last; ++degree)
+            addDegree(degree, q, [&](int input, int output, const std::vector<float>& impulse) {
+                result->addRoute(input, output, impulse, fft);
+            });
+        return result;
+    };
+
+   #if AMBVERB_DSP_WORKERS > 0
+    // Degree seven alone costs about as much as the lower degrees together.
+    // Its rows are disjoint. Only the room builder joins this work, before
+    // publication. std::async may defer when a thread is unavailable.
+    std::future<std::shared_ptr<Filters>> upper;
+    if (parallel && order == MaxAmbisonicsOrder)
+        upper = std::async(design, order, order);
+    auto filters = design(0, upper.valid() ? order - 1 : order);
+    if (upper.valid()) {
+        auto last = upper.get();
+        for (size_t i = static_cast<size_t>(order * order); i < filters->rows.size(); ++i)
+            filters->rows[i].swap(last->rows[i]);
+        filters->historyLength = std::max(filters->historyLength, last->historyLength);
+        filters->products += last->products;
+    }
+   #else
+    juce::ignoreUnused(parallel);
+    auto filters = design(0, order);
+   #endif
 
     const std::lock_guard<std::mutex> guard(cacheLock);
     if (auto existing = entry.lock())

@@ -9,6 +9,10 @@ constexpr int channelCountForOrder(int order) noexcept
     return (order + 1) * (order + 1);
 }
 
+#ifndef AMBVERB_DSP_WORKERS
+ #define AMBVERB_DSP_WORKERS 0
+#endif
+
 inline constexpr int MaxAmbisonicsChannels = channelCountForOrder(MaxAmbisonicsOrder);
 
 #if defined(AMBVERB_STEREO_COMPATIBILITY) || !defined(AMBVERB_DEFAULT_ORDER)

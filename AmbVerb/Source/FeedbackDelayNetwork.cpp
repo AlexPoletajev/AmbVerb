@@ -30,17 +30,20 @@ const std::vector<int>& delayPrimes()
     return primes;
 }
 
-template <size_t count>
-void hadamardTransform(std::array<float, count>& values) noexcept
+template <size_t count, size_t width>
+void hadamardTransform(float (&values)[count][width]) noexcept
 {
     static_assert((count & (count - 1)) == 0);
     for (size_t half = 1; half < count; half *= 2) {
         for (size_t base = 0; base < count; base += 2 * half) {
             for (size_t offset = 0; offset < half; ++offset) {
-                const float left = values[base + offset];
-                const float right = values[base + offset + half];
-                values[base + offset] = left + right;
-                values[base + offset + half] = left - right;
+                auto& a = values[base + offset];
+                auto& b = values[base + offset + half];
+                for (size_t t = 0; t < width; ++t) {
+                    const float left = a[t], right = b[t];
+                    a[t] = left + right;
+                    b[t] = left - right;
+                }
             }
         }
     }
@@ -74,7 +77,7 @@ FDN::Design FDN::design(int numLines, double sampleRate, float roomSize, float t
     return result;
 }
 
-FDN::FDN(int channels, double sampleRate, float roomSize, float t60, float ratio)
+FDN::FDN(int channels, double sampleRate, float roomSize, float t60, float ratio, bool parallel)
     : numChannels(channels), numLines(delayLineCount(channels)),
       history(static_cast<size_t>(2 * correctionPartitionSize(sampleRate, roomSize))),
       correctionOutput(channels, MaxChunkSize)
@@ -89,7 +92,8 @@ FDN::FDN(int channels, double sampleRate, float roomSize, float t60, float ratio
         line.gain = params.gain;
         line.endGain = line.gain * std::pow(line.pole, static_cast<double>(history.size()));
     }
-    designCorrection(roomSize);
+    correctionOutput.clear();
+    designCorrection(roomSize, parallel);
 }
 
 float FDN::dampingGain() const noexcept
@@ -135,15 +139,21 @@ template <int count>
 void FDN::renderNetwork(const float* w, float* const* output, int samples) noexcept
 {
     const float feedbackGain = 0.999999f / std::sqrt(static_cast<float>(count));
-    std::array<float, count> values {};
-    for (int sample = 0; sample < samples; ++sample) {
-        for (size_t i = 0; i < values.size(); ++i)
-            values[i] = lines[i].delay[lines[i].cursor];
+    int sample = 0;
+    if constexpr (count == blockLines) {
+        if (lines.front().delay.size() >= blockLength)
+            for (; sample + blockLength <= samples; sample += blockLength)
+                renderBlock(w, output, sample);
+    }
+    float values[count][1];
+    for (; sample < samples; ++sample) {
+        for (size_t i = 0; i < count; ++i)
+            values[i][0] = lines[i].delay[lines[i].cursor];
 
         hadamardTransform(values);
-        for (size_t i = 0; i < values.size(); ++i) {
+        for (size_t i = 0; i < count; ++i) {
             auto& line = lines[i];
-            const float input = values[i] * feedbackGain + w[sample];
+            const float input = values[i][0] * feedbackGain + w[sample];
             line.previous = static_cast<float>(input * line.gain + line.previous * line.pole);
             line.delay[line.cursor] = line.previous;
             if (++line.cursor == line.delay.size())
@@ -151,6 +161,60 @@ void FDN::renderNetwork(const float* w, float* const* output, int samples) noexc
         }
         for (int ch = 0; ch < numChannels; ++ch)
             output[ch][sample] = lines[static_cast<size_t>(ch)].previous;
+    }
+}
+
+// The shortest delay is longer than a block. All 64 taps of each
+// line are therefore available before any feedback needs to be written.
+// The Hadamard butterfly order and per-sample float rounding stay intact.
+void FDN::renderBlock(const float* w, float* const* output, int offset) noexcept
+{
+    constexpr size_t width = blockLength, group = 8;
+    static_assert(blockLines % group == 0 && blockLines <= MaxAmbisonicsChannels);
+    const float feedbackGain = 0.999999f / std::sqrt(static_cast<float>(blockLines));
+    for (size_t i = 0; i < blockLines; ++i) {
+        const auto& line = lines[i];
+        const size_t remaining = line.delay.size() - line.cursor;
+        if (remaining >= width)
+            std::copy_n(line.delay.data() + line.cursor, width, taps[i]);
+        else {
+            std::copy_n(line.delay.data() + line.cursor, remaining, taps[i]);
+            std::copy_n(line.delay.data(), width - remaining, taps[i] + remaining);
+        }
+    }
+
+    hadamardTransform(taps);
+    for (size_t base = 0; base < blockLines; base += group) {
+        std::array<float, group> previous;
+        std::array<double, group> gain, pole;
+        for (size_t j = 0; j < group; ++j) {
+            const auto& line = lines[base + j];
+            previous[j] = line.previous;
+            gain[j] = line.gain;
+            pole[j] = line.pole;
+        }
+        for (size_t t = 0; t < width; ++t) {
+            for (size_t j = 0; j < group; ++j) {
+                const float input = taps[base + j][t] * feedbackGain + w[static_cast<size_t>(offset) + t];
+                previous[j] = static_cast<float>(input * gain[j] + previous[j] * pole[j]);
+                taps[base + j][t] = previous[j];
+            }
+        }
+        for (size_t j = 0; j < group; ++j) {
+            const size_t index = base + j;
+            auto& line = lines[index];
+            line.previous = previous[j];
+            const size_t remaining = line.delay.size() - line.cursor;
+            if (remaining >= width)
+                std::copy_n(taps[index], width, line.delay.data() + line.cursor);
+            else {
+                std::copy_n(taps[index], remaining, line.delay.data() + line.cursor);
+                std::copy_n(taps[index] + remaining, width - remaining, line.delay.data());
+            }
+            line.cursor = remaining > width ? line.cursor + width : width - remaining;
+            if (index < static_cast<size_t>(numChannels))
+                std::copy_n(taps[index], width, output[index] + offset);
+        }
     }
 }
 
@@ -164,7 +228,7 @@ void FDN::render(const float* w, float* const* output, int samples) noexcept
     }
 }
 
-void FDN::designCorrection(float roomSize)
+void FDN::designCorrection(float roomSize, bool parallel)
 {
     const auto [start, end, length] = returnWindow(roomSize, numLines);
 
@@ -191,7 +255,7 @@ void FDN::designCorrection(float roomSize)
         impulse.assign(data + prefix, data + length);
         filters->addRoute(0, ch, impulse, fft);
     }
-    correction = std::make_unique<ScheduledConvolution>(filters);
+    correction = std::make_unique<ScheduledConvolution>(filters, parallel);
     reset();
 }
 
@@ -210,15 +274,25 @@ void FDN::process(const float* w, float* const* output, int samples) noexcept
 
     // Subtracting g*p^prefix times the delayed input makes the one-pole
     // response finite, with no double counting at the partition boundary.
-    for (int ch = 0; ch < numChannels; ++ch) {
-        auto& line = lines[static_cast<size_t>(ch)];
-        const auto* remainder = correctionOutput.getReadPointer(ch);
-        auto* out = output[ch];
-        double head = line.head;
-        for (int i = 0; i < samples; ++i) {
-            head = w[i] * line.gain + head * line.pole - delayed[static_cast<size_t>(i)] * line.endGain;
-            out[i] -= static_cast<float>(head) + remainder[i];
+    const auto* const* remainder = correctionOutput.getArrayOfReadPointers();
+    ambverb::dsp::forChannelGroups(numChannels, [&](size_t base, auto width) {
+        constexpr size_t count = decltype(width)::value;
+        std::array<double, count> head, gain, pole, endGain;
+        for (size_t j = 0; j < count; ++j) {
+            const auto& line = lines[base + j];
+            head[j] = line.head;
+            gain[j] = line.gain;
+            pole[j] = line.pole;
+            endGain[j] = line.endGain;
         }
-        line.head = head;
-    }
+        for (int i = 0; i < samples; ++i) {
+            const float past = delayed[static_cast<size_t>(i)];
+            for (size_t j = 0; j < count; ++j) {
+                head[j] = w[i] * gain[j] + head[j] * pole[j] - past * endGain[j];
+                output[base + j][i] -= static_cast<float>(head[j]) + remainder[base + j][i];
+            }
+        }
+        for (size_t j = 0; j < count; ++j)
+            lines[base + j].head = head[j];
+    });
 }

@@ -161,6 +161,22 @@ cmake --build Build-Stereo --config Release --parallel 3
 ctest --test-dir Build-Stereo -C Release --output-on-failure
 ```
 
+### Optional macOS convolution workers
+
+For a separate native seventh-order VST3 with two convolution workers per room, use the following build. The standard configuration keeps `AMBVERB_DSP_WORKERS=0`. Set it to `1` for early reflections only, or `2` to include the late-field correction. The setting takes effect on a 64-channel bus when the host reports realtime processing at preparation. Lower orders use the ordinary scheduler. Stereo builds require zero workers.
+
+```sh
+cmake -S . -B Build-HOA-MT -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
+  -DAMBVERB_DEFAULT_ORDER=7 -DAMBVERB_DSP_WORKERS=2 \
+  -DAMBVERB_PRODUCT_NAME="AmbVerb HOA MT" -DAMBVERB_PLUGIN_CODE=AvMt \
+  -DAMBVERB_BUNDLE_ID=com.alexanderpoletajev.ambverb.hoa.mt
+cmake --build Build-HOA-MT --config Release --parallel 3 --target AmbVerb_VST3
+```
+
+The audio thread uses completed rows as they become available. It computes outstanding work itself if a worker falls behind. A late worker skips rows the audio thread already mixed. This leaves the original audio delay intact.
+
+On an M1 Pro at 48 kHz and 128 samples, a [paired test](order7-paired.csv) across seven fixed rooms reduced the mean call from 0.769 to 0.122 ms with two workers and the new filter and feedback loops. All 88,080,384 output samples matched. The audio thread can return faster while the process uses more CPU across cores. See the [automation and Core Audio measurements](verification.md#seventh-order-multithreading-on-macos) for timings with zero, one and two workers.
+
 ## Signal path and timing
 
 - Supported sample rates range from 8 to 96 kHz. Host blocks can vary in
@@ -183,6 +199,9 @@ ctest --test-dir Build-Stereo -C Release --output-on-failure
   work over a frame. The early partition size is 1024 samples,
   increasing to 2048 when the room provides sufficient pre-delay. Silent
   input partitions are skipped while preserving the previous overlap.
+  DC and Nyquist share a packed slot. On Apple Silicon the complex products
+  use NEON in groups of four frequencies, accumulating two partitions at
+  a time in the original order.
 - `FeedbackDelayNetwork.cpp` excites the late field from W (ACN 0). A
   normalised Hadamard transform mixes delayed signals internally. Each
   output has its own delay line. To remove the network's initial response,
@@ -192,7 +211,9 @@ ctest --test-dir Build-Stereo -C Release --output-on-failure
   dark settings the damping filter's own decay time is bounded by the
   requested low-frequency T60 to prevent a stuck output after an edit.
 - Mix changes ramp over 10 ms. During playback a worker prepares room
-  changes, discards superseded settings and publishes the latest room.
+  changes. During continuous motion, a completed intermediate room can
+  enter the crossfade even when newer edits have arrived. This keeps
+  long sweeps moving. Settled controls require the exact target.
   The replacement is primed before a 60 ms crossfade. Edits to decay and
   HF ratio at fixed room size retain the ringing delay lines. When reflection
   spacing changes, a 5 ms input crossfade compensates for the two different
@@ -242,6 +263,8 @@ measure the processor alone with a settled room. Real host CPU load also
 depends on routing, automation, decoding and the rest of the session.
 
 ## DSP benchmark
+
+For the current seventh-order build at 128 samples, see [automation and device tests with up to two workers](verification.md#seventh-order-multithreading-on-macos). The [first serial optimizations](verification.md#seventh-order-automation-at-128-samples) and the original steady-room results below are included for comparison.
 
 Apple M1 Pro · macOS 26.5.2 · Release · 48 kHz · all inputs active. Each cell gives the median of three run averages in milliseconds, followed by the number of blocks that exceeded the audio deadline out of 768. These are elapsed times around the processor call on a shared machine.
 
