@@ -1,4 +1,7 @@
 "use strict";
+if (location.protocol === "file:") {
+  for (const a of document.querySelectorAll("a[data-offline]")) a.href = a.dataset.offline;
+}
 const $=id=>document.getElementById(id);
 const solo=Array.from(document.querySelectorAll("audio"));
 const main=$("main-audio");

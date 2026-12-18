@@ -1,5 +1,7 @@
 # AmbVerb
 
+**[▶ Open the listening room](https://alexpoletajev.github.io/AmbVerb/)** · [Three distances in 9 seconds](https://alexpoletajev.github.io/AmbVerb/#distance) · [Solo the reflections](https://alexpoletajev.github.io/AmbVerb/#paths)
+
 **How far away can a note sound if its direction stays the same?**
 
 I built AmbVerb to explore that question in my [master’s thesis at TU Berlin](Master%20Thesis.pdf) in 2017. I wanted to hear a source recede while the room stayed put. The Distance control changes the direct sound. Three frequency-dependent rotations shape the early reflections, and a feedback delay network lets the room ring after the note ends.
@@ -14,12 +16,12 @@ I made the first versions as a Pure Data external and an audio plug-in. Returnin
 
 | Recording | What to listen for |
 | --- | --- |
-| [A 64-channel room in stereo · 11.5 s](docs/seventh-order.mp3) | Listen for the change at 4.5 s. A synthetic phrase first plays dry and then in *Bright hall*. Two virtual microphones at ±23° monitor the seventh-order field. |
-| [Take the room apart · 28 s](docs/paths-matched.mp3) | Listen to the direct sound, early reflections, late reverb and their sum. Each gets seven seconds. The quiet solos are raised for listening. [Hear the original balance](docs/paths.mp3). |
-| [One phrase, three distances · 9 s](docs/distance.mp3) | At 0, 3 and 6 s the same four notes play with Distance at 10%, 40% and 70%. The direct sound recedes while the reflected sound stays at the same level. |
-| [Stereo insert · 9 s](docs/ambverb.mp3) | Compare a direct reference with the stereo build at 4.5 s. Both halves use the same direct-path delay and playback gain. |
+| [A 64-channel room in stereo · 11.5 s](https://alexpoletajev.github.io/AmbVerb/#field) | Listen for the change at 4.5 s. A synthetic phrase first plays dry and then in *Bright hall*. Two virtual microphones at ±23° monitor the seventh-order field. |
+| [Take the room apart · 28 s](https://alexpoletajev.github.io/AmbVerb/#paths) | Listen to the direct sound, early reflections, late reverb and their sum. Each gets seven seconds. The quiet solos are raised for listening. Turn off level matching to hear the original balance. |
+| [One phrase, three distances · 9 s](https://alexpoletajev.github.io/AmbVerb/#distance) | At 0, 3 and 6 s the same four notes play with Distance at 10%, 40% and 70%. The direct sound recedes while the reflected sound stays at the same level. |
+| [Stereo insert · 9 s](https://alexpoletajev.github.io/AmbVerb/#insert) | Compare a direct reference with the stereo build at 4.5 s. Both halves use the same direct-path delay and playback gain. |
 
-To follow the sound by harmonic degree, open [the listening page](docs/index.html) locally after downloading the repository. In [Take the room apart](docs/index.html#paths), pick a signal path and switch the playback trims on or off. You can also [render the examples](Tests/HostRecall/README.md#render-the-listening-examples) from source. The stereo monitor is a directional downmix. It has no binaural processing.
+Follow the sound by harmonic degree in the [listening room](https://alexpoletajev.github.io/AmbVerb/). For offline playback, download the repository and open `docs/index.html`. In [Take the room apart](https://alexpoletajev.github.io/AmbVerb/#paths), pick a signal path and switch the playback trims on or off. You can also [render the examples](Tests/HostRecall/README.md#render-the-listening-examples) from source. The stereo monitor is a directional downmix. It has no binaural processing.
 
 ## Routing
 
@@ -122,8 +124,8 @@ added to predict the output peak.
 Each amber bar shows the strongest early peak in a short time interval.
 Two arrivals can share a bar. At larger room sizes the original 16,384-sample
 filter limit also cuts off progressively more of the late reflections in
-degrees 0–3. The [interactive stereo comparison](docs/Reflexionen.html)
-shows both effects. Download the HTML file and open it locally to compare
+degrees 0–3. The [interactive stereo comparison](https://alexpoletajev.github.io/AmbVerb/Reflexionen.html)
+shows both effects. Move the room-size slider to compare
 the current filter with an uncapped calculation at 48 kHz. The comparison
 uses a left impulse, 2 s T60, 25% HF ratio and a −12 dB early gain.
 

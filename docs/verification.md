@@ -58,4 +58,4 @@ For the [room edit test](room-edits.csv), a separate macOS host paced calls to t
 
 Each cell shows elapsed-time deadline overruns divided by measured calls. At 96 kHz with 64 samples and spacing edits, 63 of those 12,000 calls also exceeded the budget on the processing thread's own CPU clock. Background load and scheduling were uncontrolled. A missed budget in this harness is a performance warning. Actual device dropouts require a measurement in the intended host.
 
-[Run the probes](../Tests/HostRecall/README.md#additional-macos-checks) · [Listen](index.html) · [Back to AmbVerb](../README.md)
+[Run the probes](../Tests/HostRecall/README.md#additional-macos-checks) · [Listen](https://alexpoletajev.github.io/AmbVerb/) · [Back to AmbVerb](../README.md)

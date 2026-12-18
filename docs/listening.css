@@ -74,3 +74,5 @@ footer span{flex:1}
 @media(max-width:580px){#rows button{grid-template-columns:6.5rem minmax(0,1fr);gap:8px;font-size:.8rem}#rows b{gap:5px}}
 @media(max-width:900px){main{grid-template-columns:1fr}.intro{padding:3rem 0 1.7rem}.intro p:last-child{max-width:54ch}.desk{margin:0 0 20px}.detail{grid-template-columns:1fr;gap:1.3rem}}
 @media(max-width:670px){:root{font-size:16px}header{height:auto;flex-wrap:wrap;gap:.85rem;padding:1.1rem 0}nav{gap:1rem}.pair{grid-template-columns:1fr}.panel-top{flex-wrap:wrap;gap:6px}.desk .tag{font-size:.68rem}.steps button{padding:.56rem .34rem}.channels{gap:1px}footer span{flex-basis:100%}#editor{margin:2.5rem 0 1.6rem}.intro{padding-top:2rem}h1{font-size:clamp(2.4rem,10vw,3.8rem)}}
+section[id], article[id]{scroll-margin-top:1.5rem}
+#distance:target,#insert:target{border-color:var(--mint)}
