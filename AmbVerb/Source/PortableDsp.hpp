@@ -1,137 +1,61 @@
 #pragma once
 
-#include <juce_audio_basics/juce_audio_basics.h>
 #include <juce_dsp/juce_dsp.h>
 
+#include <algorithm>
 #include <cstddef>
-#include <cstring>
-#include <utility>
+#include <vector>
 
-#include "BufferStorage.hpp"
-
-// Stores the non-negative half of a real FFT as interleaved real/imaginary
-// values, including independent DC and Nyquist bins.
-class SpectrumBuffer
+// JUCE FFTs are interleaved. Store the non-negative bins split into two
+// contiguous arrays so the hot complex multiply can vectorise across bins.
+// DC and Nyquist each have their own real value on every backend.
+namespace ambverb::dsp
 {
-public:
-    void allocate(std::size_t newFftSize)
-    {
-        fftSize = newFftSize;
-        numBins = fftSize / 2 + 1;
-        interleaved.allocate(numBins * 2);
-        clear();
-    }
-
-    void clear() noexcept
-    {
-        interleaved.clear();
-    }
-
-    void swapWith(SpectrumBuffer& other) noexcept
-    {
-        interleaved.swapWith(other.interleaved);
-        std::swap(fftSize, other.fftSize);
-        std::swap(numBins, other.numBins);
-    }
-
-    [[nodiscard]] std::size_t getFftSize() const noexcept { return fftSize; }
-    [[nodiscard]] std::size_t getNumBins() const noexcept { return numBins; }
-    [[nodiscard]] std::size_t getNumFloats() const noexcept { return numBins * 2; }
-
-    [[nodiscard]] float* data() noexcept { return interleaved.get(); }
-    [[nodiscard]] const float* data() const noexcept { return interleaved.get(); }
-
-    [[nodiscard]] float& real(std::size_t bin) noexcept { return interleaved[2 * bin]; }
-    [[nodiscard]] const float& real(std::size_t bin) const noexcept
-    {
-        return interleaved[2 * bin];
-    }
-
-    [[nodiscard]] float& imag(std::size_t bin) noexcept { return interleaved[2 * bin + 1]; }
-    [[nodiscard]] const float& imag(std::size_t bin) const noexcept
-    {
-        return interleaved[2 * bin + 1];
-    }
-
-private:
-    FloatBuffer interleaved;
-    std::size_t fftSize = 0;
-    std::size_t numBins = 0;
-};
-
-// JUCE normalises its real FFT API across platform backends. The legacy AmbVerb
-// code used the raw vDSP scaling instead: forward spectra were doubled and an
-// inverse transform was N times larger. Keeping those conventions here allows
-// the existing convolution gains to remain unchanged during the portability
-// refactor.
-class PortableRealFft
+inline void split(const float* fft, float* spectrum, size_t bins) noexcept
 {
-public:
-    explicit PortableRealFft(int order)
-        : fft(order), fftSize(std::size_t { 1 } << order), workspace(2 * fftSize)
-    {
-        workspace.clear();
+    for (size_t i = 0; i < bins; ++i) {
+        spectrum[i] = fft[2 * i];
+        spectrum[i + bins] = fft[2 * i + 1];
     }
+}
 
-    void forwardVdspCompatible(const float* input, SpectrumBuffer& output) noexcept
-    {
-        jassert(output.getFftSize() == fftSize);
-        workspace.clear();
-        std::memcpy(workspace.get(), input, fftSize * sizeof(float));
-        fft.performRealOnlyForwardTransform(workspace.get(), true);
-        juce::FloatVectorOperations::copyWithMultiply(output.data(),
-                                                      workspace.get(),
-                                                      2.0f,
-                                                      output.getNumFloats());
+inline void interleave(const float* spectrum, float* fft, size_t bins) noexcept
+{
+    for (size_t i = 0; i < bins; ++i) {
+        fft[2 * i] = spectrum[i];
+        fft[2 * i + 1] = spectrum[i + bins];
     }
+}
 
-    void inverseVdspCompatible(const SpectrumBuffer& input, float* output) noexcept
-    {
-        jassert(input.getFftSize() == fftSize);
-        workspace.clear();
-        std::memcpy(workspace.get(), input.data(), input.getNumFloats() * sizeof(float));
-        fft.performRealOnlyInverseTransform(workspace.get());
-        juce::FloatVectorOperations::copyWithMultiply(output,
-                                                      workspace.get(),
-                                                      static_cast<float>(fftSize),
-                                                      fftSize);
+// Input, filter and accumulation storage are always distinct.
+inline void accumulate(const float* input, const float* filter,
+                       float* __restrict result, size_t bins) noexcept
+{
+    for (size_t i = 0; i < bins; ++i) {
+        result[i]        += input[i] * filter[i] - input[i + bins] * filter[i + bins];
+        result[i + bins] += input[i] * filter[i + bins] + input[i + bins] * filter[i];
     }
+}
 
-    static void multiply(const SpectrumBuffer& left,
-                         const SpectrumBuffer& right,
-                         SpectrumBuffer& destination) noexcept
-    {
-        jassert(left.getFftSize() == right.getFftSize()
-                && left.getFftSize() == destination.getFftSize());
+// Called outside the audio thread. Skip exactly empty partitions, keeping
+// their delay in the lag of subsequent partitions.
+template <typename Add>
+void partitionImpulse(const float* impulse, size_t length, float gain, size_t period,
+                      juce::dsp::FFT& fft, Add add)
+{
+    std::vector<float> workspace(4 * period);
+    for (size_t offset = 0; offset < length; offset += period) {
+        const auto count = std::min(period, length - offset);
+        const auto* start = impulse + offset;
+        if (std::all_of(start, start + count, [](float v) { return v == 0.0f; }))
+            continue;
 
-        for (std::size_t bin = 0; bin < left.getNumBins(); ++bin) {
-            const float leftReal = left.real(bin);
-            const float leftImag = left.imag(bin);
-            const float rightReal = right.real(bin);
-            const float rightImag = right.imag(bin);
-            destination.real(bin) = leftReal * rightReal - leftImag * rightImag;
-            destination.imag(bin) = leftReal * rightImag + leftImag * rightReal;
-        }
+        juce::FloatVectorOperations::copyWithMultiply(workspace.data(), start, gain, count);
+        std::fill(workspace.data() + count, workspace.data() + 2 * period, 0.0f);
+        fft.performRealOnlyForwardTransform(workspace.data(), true);
+        std::vector<float> bins(2 * (period + 1));
+        split(workspace.data(), bins.data(), period + 1);
+        add(offset / period, std::move(bins));
     }
-
-    static void add(const SpectrumBuffer& source, SpectrumBuffer& destination) noexcept
-    {
-        jassert(source.getFftSize() == destination.getFftSize());
-        juce::FloatVectorOperations::add(destination.data(),
-                                         source.data(),
-                                         source.getNumFloats());
-    }
-
-    static void copy(const SpectrumBuffer& source, SpectrumBuffer& destination) noexcept
-    {
-        jassert(source.getFftSize() == destination.getFftSize());
-        juce::FloatVectorOperations::copy(destination.data(),
-                                          source.data(),
-                                          source.getNumFloats());
-    }
-
-private:
-    juce::dsp::FFT fft;
-    std::size_t fftSize;
-    FloatBuffer workspace;
-};
+}
+}

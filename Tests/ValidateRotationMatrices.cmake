@@ -1,5 +1,5 @@
-set(expected_value_count 256)
-set(matrix_names Rxz3_1 Rxz3_2 Ryz3_1 Ryz3_2)
+set(expected_value_count 4096)
+set(matrix_names Rxz7_1 Rxz7_2 Ryz7_1 Ryz7_2)
 
 foreach(matrix_name IN LISTS matrix_names)
     set(matrix_path "${MATRIX_DIR}/${matrix_name}")

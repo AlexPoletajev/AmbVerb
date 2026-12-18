@@ -12,10 +12,22 @@
       <FILE id="Fc8spE" name="PluginEditor.cpp" compile="1" resource="0"
             file="Source/PluginEditor.cpp"/>
       <FILE id="HBOnWK" name="PluginEditor.h" compile="0" resource="0" file="Source/PluginEditor.h"/>
-      <FILE id="bufSto" name="BufferStorage.hpp" compile="0" resource="0"
-            file="Source/BufferStorage.hpp"/>
       <FILE id="portDs" name="PortableDsp.hpp" compile="0" resource="0"
             file="Source/PortableDsp.hpp"/>
+      <FILE id="convPt" name="PartitionedConvolution.hpp" compile="0" resource="0"
+            file="Source/PartitionedConvolution.hpp"/>
+      <FILE id="revEng" name="ReverbEngine.hpp" compile="0" resource="0"
+            file="Source/ReverbEngine.hpp"/>
+      <FILE id="uiLook" name="PluginLookAndFeel.hpp" compile="0" resource="0"
+            file="Source/PluginLookAndFeel.hpp"/>
+      <FILE id="uiRmd0" name="RoomResponse.hpp" compile="0" resource="0"
+            file="Source/RoomResponse.hpp"/>
+      <FILE id="uiRmd1" name="ResponsePlot.hpp" compile="0" resource="0"
+            file="Source/ResponsePlot.hpp"/>
+      <FILE id="uiRmd2" name="RoomField.hpp" compile="0" resource="0"
+            file="Source/RoomField.hpp"/>
+      <FILE id="uiRmd3" name="ResponseView.hpp" compile="0" resource="0"
+            file="Source/ResponseView.hpp"/>
       <FILE id="cmpFlg" name="CompilationFlags.h" compile="0" resource="0"
             file="Source/CompilationFlags.h"/>
       <FILE id="earCpp" name="EarlyReflections.cpp" compile="1" resource="0"
@@ -28,10 +40,10 @@
             file="Source/FeedbackDelayNetwork.hpp"/>
     </GROUP>
     <GROUP id="matRes" name="RotationMatrices">
-      <FILE id="rxz31r" name="Rxz3_1" compile="0" resource="1" file="RotationMatrices/Rxz3_1"/>
-      <FILE id="rxz32r" name="Rxz3_2" compile="0" resource="1" file="RotationMatrices/Rxz3_2"/>
-      <FILE id="ryz31r" name="Ryz3_1" compile="0" resource="1" file="RotationMatrices/Ryz3_1"/>
-      <FILE id="ryz32r" name="Ryz3_2" compile="0" resource="1" file="RotationMatrices/Ryz3_2"/>
+      <FILE id="rxz71r" name="Rxz7_1" compile="0" resource="1" file="RotationMatrices/Rxz7_1"/>
+      <FILE id="rxz72r" name="Rxz7_2" compile="0" resource="1" file="RotationMatrices/Rxz7_2"/>
+      <FILE id="ryz71r" name="Ryz7_1" compile="0" resource="1" file="RotationMatrices/Ryz7_1"/>
+      <FILE id="ryz72r" name="Ryz7_2" compile="0" resource="1" file="RotationMatrices/Ryz7_2"/>
     </GROUP>
   </MAINGROUP>
   <MODULES>

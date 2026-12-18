@@ -20,7 +20,7 @@ jobs:
         run: >-
           cmake --build Build --config Release --parallel 3
           --target AmbVerb_Standalone AmbVerb_VST3 AmbVerb_AU
-          AmbVerbAudioRegression AmbVerbPartitionedConvolutionTest
+          AmbVerbAudioRegression AmbVerbPartitionedConvolutionTest AmbVerbProcessorChecks AmbVerbVst3HostTest
 
       - name: Run tests
         run: ctest --test-dir Build -C Release --output-on-failure

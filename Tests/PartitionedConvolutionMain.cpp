@@ -13,8 +13,10 @@ constexpr int numInputs = 2;
 constexpr int numOutputs = 3;
 constexpr int maximumBlockSize = 257;
 constexpr int signalLength = 2048;
-constexpr int impulseLength = 777;
-constexpr int renderLength = signalLength + impulseLength - 1;
+constexpr int impulseLength = 3207;
+constexpr int partitionSize = 512;
+constexpr int latency = 2 * partitionSize;
+constexpr int renderLength = signalLength + impulseLength - 1 + latency;
 
 struct Route
 {
@@ -63,7 +65,7 @@ std::array<std::vector<float>, numOutputs> directConvolution(
         channel.resize(renderLength, 0.0f);
 
     for (const auto& route : routes) {
-        for (int sample = 0; sample < renderLength; ++sample) {
+        for (int sample = 0; sample < renderLength - latency; ++sample) {
             double value = 0.0;
             const int firstImpulseSample = std::max(0, sample - signalLength + 1);
             const int lastImpulseSample = std::min(sample, impulseLength - 1);
@@ -78,7 +80,7 @@ std::array<std::vector<float>, numOutputs> directConvolution(
             }
 
             output[static_cast<std::size_t>(route.output)]
-                  [static_cast<std::size_t>(sample)] += static_cast<float>(value);
+                  [static_cast<std::size_t>(sample + latency)] += static_cast<float>(value);
         }
     }
 
@@ -86,7 +88,7 @@ std::array<std::vector<float>, numOutputs> directConvolution(
 }
 
 std::array<std::vector<float>, numOutputs> render(
-    PartitionedConvolutionBank& bank,
+    ScheduledConvolution& bank,
     const std::array<std::vector<float>, numInputs>& input,
     const std::vector<int>& blockPattern)
 {
@@ -160,22 +162,17 @@ int main()
         { 0, 0, makeImpulse(0, 23, 0.31f) },
         { 1, 0, makeImpulse(11, 37, -0.19f) },
         { 0, 1, makeImpulse(3, 41, 0.23f) },
-        { 1, 2, makeImpulse(29, 19, -0.17f) }
+        { 1, 2, makeImpulse(29, 19, -0.17f) },
+        { 0, 2, makeImpulse(1234, 113, 0.4f) }
     };
     const auto expected = directConvolution(input, routes);
-    PartitionedConvolutionBank bank(48000.0,
-                                    maximumBlockSize,
-                                    numInputs,
-                                    numOutputs);
-
-    for (const auto& route : routes) {
-        bank.addRoute(route.input,
-                      route.output,
-                      route.impulse.data(),
-                      route.impulse.size());
-    }
-
-    bank.prepare();
+    auto matrix = std::make_shared<ScheduledConvolution::Filters>(numInputs, numOutputs, partitionSize);
+    juce::dsp::FFT designer(matrix->fftOrder());
+    for (const auto& route : routes)
+        matrix->addRoute(route.input, route.output, route.impulse, designer);
+    ScheduledConvolution bank(matrix);
+    if (bank.latency() != latency)
+        return 1;
     const auto variable = render(bank,
                                  input,
                                  { 1, 17, 64, 3, 256, 31, 127, 257, 5, 89 });
@@ -184,5 +181,59 @@ int main()
     bank.reset();
     const auto fixed = render(bank, input, { maximumBlockSize });
     const bool fixedPassed = compare(fixed, expected, "fixed callbacks");
-    return variablePassed && fixedPassed ? 0 : 1;
+    // Cover scheduled overlap-add across multiple partitions, including a
+    // completely empty partition, a boundary tap and a trailing empty row.
+    constexpr int channels = 4;
+    constexpr int period = earlyPartitionSize(Qmin);
+    constexpr int window = 773; // Exercise a playback boundary inside a collection frame.
+    constexpr int length = 11 * period;
+    const std::array<int, 6> taps { 0, period - 1, period, 3 * period, 3 * period + 1, 4 * period };
+    std::vector<float> impulse(4 * period + 1);
+    auto filters = std::make_shared<ScheduledConvolution::Filters>(channels, channels, period, window);
+    juce::dsp::FFT fft(filters->fftOrder());
+    juce::AudioBuffer<float> signal(channels, length), reference(channels, length);
+    signal.clear();
+    reference.clear();
+    for (int ch = 0; ch < channels; ++ch)
+        for (int i = 0; i < length; ++i)
+            signal.setSample(ch, i, 0.1f * std::sin(static_cast<float>((ch + 1) * (i + 1)) * 0.017f));
+
+    // The overlap of the final active frame must survive the silent gap.
+    signal.clear(2 * period, 3 * period);
+    for (const auto& route : routes) {
+        for (const auto tap : taps) {
+            const float coefficient = static_cast<float>(route.input + route.output + 1)
+                * (tap % 2 == 0 ? 0.25f : -0.12f);
+            impulse[static_cast<size_t>(tap)] = coefficient;
+            const int shift = period + window + tap;
+            reference.addFrom(route.output, shift, signal, route.input, 0, length - shift, coefficient);
+        }
+        filters->addRoute(route.input, route.output, impulse, fft);
+    }
+    ScheduledConvolution scheduled(filters);
+    float maxError = 0.0f;
+    for (const int blockSize : { 1, 67, 512, 2171 }) {
+        scheduled.reset();
+        for (int offset = 0; offset < length; offset += blockSize) {
+            const int count = std::min(blockSize, length - offset);
+            std::array<const float*, channels> in {};
+            std::array<float*, channels> out {};
+            juce::AudioBuffer<float> result(channels, count);
+            for (int ch = 0; ch < channels; ++ch) {
+                in[static_cast<size_t>(ch)] = signal.getReadPointer(ch, offset);
+                out[static_cast<size_t>(ch)] = result.getWritePointer(ch);
+            }
+            scheduled.process(in.data(), out.data(), count);
+            for (int ch = 0; ch < channels; ++ch) {
+                for (int i = 0; i < count; ++i) {
+                    const float error = result.getSample(ch, i) - reference.getSample(ch, offset + i);
+                    if (!std::isfinite(error))
+                        return 1;
+                    maxError = std::max(maxError, std::abs(error));
+                }
+            }
+        }
+    }
+    std::cout << "scheduled callbacks: max abs " << maxError << '\n';
+    return variablePassed && fixedPassed && maxError < 2.0e-5f ? 0 : 1;
 }

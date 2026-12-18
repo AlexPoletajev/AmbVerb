@@ -9,6 +9,7 @@
 
 namespace
 {
+constexpr int referenceChannels = channelCountForOrder(ReferenceOrder);
 constexpr double audioAbsoluteTolerance = 5.0e-6;
 constexpr double audioRelativeTolerance = 5.0e-4;
 
@@ -173,6 +174,11 @@ bool render(AmbVerbAudioProcessor& processor,
             juce::String& error)
 {
     processor.releaseResources();
+    const auto layout = juce::AudioChannelSet::ambisonic(ReferenceOrder);
+    if (!processor.setBusesLayout({ { layout }, { layout } })) {
+        error = "could not select the reference Ambisonics layout";
+        return false;
+    }
 
     if (! applyParameters(processor, testCase.parameters)) {
         error = "could not set one or more plug-in parameters";
@@ -181,17 +187,17 @@ bool render(AmbVerbAudioProcessor& processor,
 
     processor.prepareToPlay(testCase.sampleRate, testCase.blockSize);
 
-    if (processor.getTotalNumInputChannels() != NumAmbisonicsChannels
-        || processor.getTotalNumOutputChannels() != NumAmbisonicsChannels) {
+    if (processor.getTotalNumInputChannels() != referenceChannels
+        || processor.getTotalNumOutputChannels() != referenceChannels) {
         error = "processor is not configured for 16-channel third-order Ambisonics";
         return false;
     }
 
     const int totalSamples = testCase.blockSize * testCase.numBlocks;
-    output.setSize(NumAmbisonicsChannels, totalSamples, false, true, false);
+    output.setSize(referenceChannels, totalSamples, false, true, false);
     output.clear();
 
-    juce::AudioBuffer<float> block(NumAmbisonicsChannels, testCase.blockSize);
+    juce::AudioBuffer<float> block(referenceChannels, testCase.blockSize);
     juce::MidiBuffer midi;
 
     for (int start = 0; start < totalSamples; start += testCase.blockSize) {
@@ -199,7 +205,7 @@ bool render(AmbVerbAudioProcessor& processor,
         addStimulus(block, testCase.stimulus, start);
         processor.processBlock(block, midi);
 
-        for (int channel = 0; channel < NumAmbisonicsChannels; ++channel)
+        for (int channel = 0; channel < referenceChannels; ++channel)
             output.copyFrom(channel,
                             start,
                             block,
@@ -290,7 +296,7 @@ bool readWaveFile(const juce::File& file,
         return false;
     }
 
-    if (reader->numChannels != NumAmbisonicsChannels
+    if (reader->numChannels != referenceChannels
         || reader->lengthInSamples <= 0
         || reader->lengthInSamples > std::numeric_limits<int>::max()) {
         error = "reference has an unexpected channel count or length: " + file.getFullPathName();
@@ -414,8 +420,8 @@ juce::var makeManifest()
     auto root = std::make_unique<juce::DynamicObject>();
     root->setProperty("formatVersion", 1);
     root->setProperty("description", "AmbVerb pre-portability audio regression reference");
-    root->setProperty("ambisonicsOrder", AmbisonicsOrder);
-    root->setProperty("channels", NumAmbisonicsChannels);
+    root->setProperty("ambisonicsOrder", ReferenceOrder);
+    root->setProperty("channels", referenceChannels);
     root->setProperty("absoluteTolerance", audioAbsoluteTolerance);
     root->setProperty("relativeTolerance", audioRelativeTolerance);
 

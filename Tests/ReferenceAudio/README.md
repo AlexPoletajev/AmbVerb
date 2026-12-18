@@ -1,20 +1,17 @@
 # Audio regression references
 
-This directory will contain the 16-channel, 32-bit floating-point WAV files
-captured from the stabilized Accelerate/vDSP implementation before the portable
-DSP backend is introduced.
+These four 16-channel, 32-bit floating-point WAVs were captured from the
+stabilised Accelerate/vDSP implementation on macOS. Their manifest defines
+the third-order reference cases and tolerances. The native regression test
+explicitly selects order 3 regardless of the initial bus configured at build
+time. Higher orders are covered by separate processor and VST3 tests.
 
-On macOS, capture the baseline with the dedicated build target:
+Inspect the comparison report and mismatching renders under
+`Build/AudioRegression/current/` before changing the baseline. Only replace
+the references for an intentional audible or mathematical change.
+
+To deliberately regenerate the WAVs and manifest on macOS, use a native build.
 
 ```sh
 cmake --build Build --config Release --target AmbVerbCaptureAudioReference
 ```
-
-Commit `manifest.json` and the generated WAV files before replacing the DSP
-backend. Once the manifest exists, CMake automatically changes the audio CTest
-from baseline capture mode to reference comparison mode on the next configure
-run.
-
-Do not update the references merely to make a failing refactor pass. Inspect the
-generated `Build/AudioRegression/current` WAV files and `report.json` first, and
-only accept a new baseline when the audible or mathematical change is intended.

@@ -2,12 +2,11 @@
 
 #include <JuceHeader.h>
 
+#include <array>
 #include <atomic>
+#include <memory>
 
-#include "BufferStorage.hpp"
 #include "CompilationFlags.h"
-#include "EarlyReflections.hpp"
-#include "FeedbackDelayNetwork.hpp"
 
 namespace ParameterIDs
 {
@@ -20,9 +19,7 @@ inline constexpr auto fdnT60 = "FdnT60";
 inline constexpr auto fdnT60Ratio = "FdnT60Ratio";
 }
 
-class AmbVerbAudioProcessor final : public juce::AudioProcessor,
-                                    private juce::AudioProcessorValueTreeState::Listener,
-                                    private juce::AsyncUpdater
+class AmbVerbAudioProcessor final : public juce::AudioProcessor
 {
 public:
     AmbVerbAudioProcessor();
@@ -30,6 +27,7 @@ public:
 
     void prepareToPlay(double sampleRate, int samplesPerBlock) override;
     void releaseResources() override;
+    void reset() override;
 
    #ifndef JucePlugin_PreferredChannelConfigurations
     bool isBusesLayoutSupported(const BusesLayout& layouts) const override;
@@ -60,18 +58,21 @@ public:
         return parameterState;
     }
 
+    [[nodiscard]] int getProcessingOrder() const noexcept { return displayOrder.load(); }
+    [[nodiscard]] double getProcessingRate() const noexcept { return displayRate.load(); }
+    [[nodiscard]] bool isRoomChanging() const noexcept { return changingRoom.load(); }
+    float takePeak(int index) noexcept;
+    void enablePathMeter(bool enable) noexcept;
+    std::array<float, 3> takePathPeaks() noexcept;
+    // Effective direct, reflection and tail gains before the mix ramps.
+    static std::array<float, 3> mixGains(float distance, float early, float late, float reverb) noexcept;
+
 private:
+    class Renderer;
     static juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
     static float parameterToGain(float value) noexcept;
     static float distanceToGain(float value) noexcept;
 
-    void parameterChanged(const juce::String& parameterID, float newValue) override;
-    void handleAsyncUpdate() override;
-    void rebuildDspConfiguration(bool activateImmediately);
-    void loadRotationMatrices();
-
-    FDN fdn;
-    EarlyRef earlyref;
     juce::AudioProcessorValueTreeState parameterState;
 
     std::atomic<float>* earlyRefVolumeParameter = nullptr;
@@ -82,14 +83,13 @@ private:
     std::atomic<float>* fdnT60Parameter = nullptr;
     std::atomic<float>* fdnT60RatioParameter = nullptr;
 
-    FloatBuffer directSoundBuffer[NumAmbisonicsChannels];
-    FloatBuffer earlyReflectionBuffer[NumAmbisonicsChannels];
-    std::size_t delayWritePosition = 0;
-   #if defined(AMBVERB_STEREO_COMPATIBILITY)
-    juce::AudioBuffer<float> stereoCompatibilityBuffer;
-   #endif
-    std::atomic<float> appliedRoomSize { static_cast<float>(MinRoomsize) };
-    bool prepared = false;
+    std::atomic<int> displayOrder { DefaultAmbisonicsOrder };
+    std::atomic<double> displayRate { 0.0 };
+    std::atomic<bool> changingRoom { false };
+    std::array<std::atomic<float>, MaxAmbisonicsChannels> peaks {};
+    std::atomic<int> meterUsers { 0 };
+    std::array<std::atomic<float>, 3> pathPeaks {};
+    std::unique_ptr<Renderer> renderer;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(AmbVerbAudioProcessor)
 };

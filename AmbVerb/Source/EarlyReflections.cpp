@@ -6,831 +6,253 @@
 //  Copyright © 2023 Alexander Poletajev. All rights reserved.
 //
 
-#include <algorithm>
+#include "EarlyReflections.hpp"
+#include <BinaryData.h>
+
 #include <array>
 #include <cmath>
-#include <cstdio>
-#include <cstring>
 #include <limits>
+#include <locale>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
-#include "EarlyReflections.hpp"
 
 namespace
 {
+// At 80 degrees the |m|=7 rotation would discard 25.5% of its energy
+// with the original eight sidebands. Increasing by two per extra degree
+// bounds this loss below 4e-6 for every supported |m|, including order 3.
+constexpr int sidebands(int degree) noexcept
+{
+    return Trunc + 2 * std::max(0, degree - ReferenceOrder);
+}
+constexpr int width = 2 * MaxAmbisonicsOrder + 1;
+using Matrix = float[MaxAmbisonicsChannels][MaxAmbisonicsChannels];
+using Block = float[width][width];
+using Rotation = Block[sidebands(MaxAmbisonicsOrder) + 1];
+
+// The lower-degree ACN blocks of the order-seven files contain the entire
+// corresponding lower-order transform. Check the assumption before using it.
+struct Basis
+{
+    Matrix x {}, inverseX {}, y {}, inverseY {};
+
+    static void read(const char* data, int bytes, Matrix& matrix)
+    {
+        std::istringstream input { std::string(data, static_cast<size_t>(bytes)) };
+        input.imbue(std::locale::classic());
+        for (auto& row : matrix)
+            for (float& value : row)
+                if (!(input >> value) || !std::isfinite(value))
+                    throw std::runtime_error("Invalid AmbVerb rotation data");
+
+        if (!(input >> std::ws).eof())
+            throw std::runtime_error("Unexpected trailing AmbVerb rotation data");
+    }
+
+    static void validate(const Matrix& forward, const Matrix& inverse)
+    {
+        for (int i = 0; i < MaxAmbisonicsChannels; ++i) {
+            for (int j = 0; j < MaxAmbisonicsChannels; ++j) {
+                const bool distinct = static_cast<int>(std::sqrt(i)) != static_cast<int>(std::sqrt(j));
+                if (distinct && (forward[i][j] != 0.0f || inverse[i][j] != 0.0f))
+                    throw std::runtime_error("AmbVerb rotation mixes ACN degrees");
+
+                double value = 0.0;
+                for (int k = 0; k < MaxAmbisonicsChannels; ++k)
+                    value += static_cast<double>(forward[i][k]) * inverse[k][j];
+                if (std::abs(value - (i == j ? 1.0 : 0.0)) > 1.0e-6)
+                    throw std::runtime_error("AmbVerb rotation inverse mismatch");
+            }
+        }
+    }
+
+    Basis()
+    {
+        read(BinaryData::Rxz7_1, BinaryData::Rxz7_1Size, x);
+        read(BinaryData::Rxz7_2, BinaryData::Rxz7_2Size, inverseX);
+        read(BinaryData::Ryz7_1, BinaryData::Ryz7_1Size, y);
+        read(BinaryData::Ryz7_2, BinaryData::Ryz7_2Size, inverseY);
+        validate(x, inverseX);
+        validate(y, inverseY);
+    }
+};
+
+// Integer-order series for the small arguments used here (up to 7 * 80 degrees).
 double integerBesselJ(int order, double argument) noexcept
 {
-    jassert(order >= 0);
-
     const double halfArgument = 0.5 * argument;
     double term = 1.0;
-
     for (int i = 1; i <= order; ++i)
-        term *= halfArgument / static_cast<double>(i);
+        term *= halfArgument / i;
 
     double result = term;
-
     for (int k = 1; k <= 64; ++k) {
-        term *= -(halfArgument * halfArgument)
-            / (static_cast<double>(k) * static_cast<double>(order + k));
+        term *= -(halfArgument * halfArgument) / (k * (order + k));
         result += term;
-
-        if (std::abs(term)
-            <= std::numeric_limits<double>::epsilon()
-                * std::max(1.0, std::abs(result)))
+        if (std::abs(term) <= std::numeric_limits<double>::epsilon() * std::max(1.0, std::abs(result)))
             break;
     }
-
     return result;
 }
+
+void rotateBasis(const Block& z, const Matrix& forward, const Matrix& inverse,
+                 int base, int size, Block& result)
+{
+    Block intermediate {};
+    for (int i = 0; i < size; ++i)
+        for (int k = 0; k < size; ++k)
+            for (int j = 0; j < size; ++j)
+                intermediate[i][j] += forward[base + i][base + k] * z[k][j];
+
+    for (int i = 0; i < size; ++i)
+        for (int k = 0; k < size; ++k)
+            for (int j = 0; j < size; ++j)
+                result[i][j] += intermediate[i][k] * inverse[base + k][base + j];
 }
 
-EarlyRef::EarlyRef() {
-    earlyrefVolume = 0.7;
-    EarlyrefDelayTime = 0;
-    FilterCoeffA = 1;
-    FilterCoeffB = 0;
-
-    for (int i = 0; i < NumAmbisonicsChannels; i++) {
-        InBuffer[i].allocate(earlyref_Buffersize);
-
-        if (InBuffer[i] == nullptr) {
-            perror("Error Allocating Memory"); return;
-        }
-
-        OutBuffer[i].allocate(earlyref_Buffersize);
-
-        if (OutBuffer[i] == nullptr) {
-            perror("Error Allocating Memory"); return;
-        }
-
-        Output[i].allocate(earlyref_Buffersize);
-
-        if (Output[i] == nullptr) {
-            perror("Error Allocating Memory"); return;
-        }
-
-        Filter_InitialSample[i] = 0;
-    }
-
-    FFTconvBuffer1.allocate(earlyref_Buffersize);
-
-    if (FFTconvBuffer1 == nullptr) {
-        perror("Error Allocating Memory"); return;
-    }
-
-    FilterBuffer.allocate(earlyref_Buffersize);
-
-    if (FilterBuffer == nullptr) {
-        perror("Error Allocating Memory"); return;
-    }
-
-    for (int i = 0; i < NumAmbisonicsChannels; ++i) {
-        audioInputSpectrum[i].allocate(earlyref_Buffersize);
-        matrixOutputSpectrum[i].allocate(earlyref_Buffersize);
-    }
-
-    matrixProductSpectrum.allocate(earlyref_Buffersize);
-
-    fftScale = 0.5f / (float)(16.0f * earlyref_Buffersize);
-
-    //......
-
-    for (int i = 0; i < NumAmbisonicsChannels; i++) {
-        for (int u = 0; u < NumAmbisonicsChannels; u++) {
-            Rx[i][u].allocate(earlyref_Buffersize);
-
-            if (Rx[i][u] == nullptr) {
-                perror("Error Allocating Memory"); return;
-            }
-
-            Ry[i][u].allocate(earlyref_Buffersize);
-
-            if (Ry[i][u] == nullptr) {
-                perror("Error Allocating Memory"); return;
-            }
-
-            Rz10[i][u].allocate(earlyref_Buffersize);
-
-            if (Rz10[i][u] == nullptr) {
-                perror("Error Allocating Memory"); return;
-            }
-
-            Rz13[i][u].allocate(earlyref_Buffersize);
-
-            if (Rz13[i][u] == nullptr) {
-                perror("Error Allocating Memory"); return;
-            }
-
-            Rz19[i][u].allocate(earlyref_Buffersize);
-
-            if (Rz19[i][u] == nullptr) {
-                perror("Error Allocating Memory"); return;
-            }
-
-            DummyMatrix1[i][u].allocate(earlyref_Buffersize);
-
-            if (DummyMatrix1[i][u] == nullptr) {
-                perror("Error Allocating Memory"); return;
-            }
-
-            // CalculateRxyz applies a non-wrapping time offset before taking
-            // another full FFT, so this buffer deliberately has a zero-padded
-            // second half.
-            Rxyz[i][u].allocate(2 * earlyref_Buffersize);
-
-            if (Rxyz[i][u] == nullptr) {
-                perror("Error Allocating Memory"); return;
-            }
-
-            fft_Rx[i][u].allocate(earlyref_Buffersize);
-            fft_Ry[i][u].allocate(earlyref_Buffersize);
-            fft_Rz[i][u].allocate(earlyref_Buffersize);
-            fft_Rxyz[i][u].allocate(earlyref_Buffersize);
-            fft_Rxyz_TEMP[i][u].allocate(earlyref_Buffersize);
-        }
-    }
-
-    for (int i = 0; i < (AmbisonicsOrder * 2 + 1) * 2; i++) {
-        hBuffer[i].allocate(earlyref_Buffersize);
-
-        if (hBuffer[i] == nullptr) {
-            perror("Error Allocating Memory"); return;
-        }
-    }
-
-    Phi = 80.0;
-    Q = 400.0;
+const Basis& rotationBasis()
+{
+    static const Basis basis;
+    return basis;
 }
 
-void EarlyRef::prepare(double sampleRate, int maximumBlockSize) {
-    if (sampleRate <= 0.0
-        || maximumBlockSize <= 0
-        || static_cast<std::size_t>(maximumBlockSize) > earlyref_Buffersize)
-        throw std::invalid_argument("Unsupported early-reflection configuration");
+template <class Emit>
+void addDegree(int degree, int q, Emit&& emit)
+{
+    const auto& basis = rotationBasis();
+    const int base = degree * degree;
+    const int size = 2 * degree + 1;
+    const auto phi = juce::degreesToRadians(80.0f);
+    const int dx = static_cast<int>(static_cast<float>(q) * Qx);
+    const int dy = static_cast<int>(static_cast<float>(q) * Qy);
 
-    const juce::SpinLock::ScopedLockType lock(matrixLock);
-    preparedSampleRate = sampleRate;
-    preparedMaximumBlockSize = maximumBlockSize;
-    activeConvolutionBank.reset();
-    pendingConvolutionBank.reset();
-    matrixReady.store(false, std::memory_order_release);
-    reset();
-}
-
-void EarlyRef::reset() {
-    for (int i = 0; i < NumAmbisonicsChannels; ++i) {
-        InBuffer[i].clear();
-        OutBuffer[i].clear();
-        Output[i].clear();
-        Filter_InitialSample[i] = 0.0f;
-    }
-
-    FFTconvBuffer1.clear();
-    FilterBuffer.clear();
-    outBufferReadPosition = 0;
-
-    if (activeConvolutionBank != nullptr)
-        activeConvolutionBank->reset();
-
-    if (pendingConvolutionBank != nullptr)
-        pendingConvolutionBank->reset();
-}
-
-void EarlyRef::processBlock(const float *const Block[], int DspBlocksize) {
-    if (DspBlocksize <= 0 || static_cast<std::size_t>(DspBlocksize) > earlyref_Buffersize) {
-        jassertfalse;
-        return;
-    }
-
-    UnlockRotationMatrixForCalculaion();
-
-    if (activeConvolutionBank != nullptr) {
-        std::array<float*, NumAmbisonicsChannels> outputPointers {};
-
-        for (int channel = 0; channel < NumAmbisonicsChannels; ++channel)
-            outputPointers[static_cast<std::size_t>(channel)] = Output[channel];
-
-        activeConvolutionBank->process(Block,
-                                       outputPointers.data(),
-                                       DspBlocksize);
-    } else {
-        for (int i = 0; i < NumAmbisonicsChannels; i++) {
-            juce::FloatVectorOperations::clear(InBuffer[i], earlyref_Buffersize);
-            memcpy(InBuffer[i], Block[i], DspBlocksize * sizeof(float));
+    // The coefficients at positive and negative offsets are equal. Compute
+    // each absolute offset once, then reuse it for both sides of the impulse.
+    const int radius = sidebands(degree);
+    const int axis = radius + 1;
+    Rotation x {}, y {}, z {};
+    for (int k = 0; k <= radius; ++k) {
+        const float sign = (k / 2) % 2 == 0 ? 1.0f : -1.0f;
+        for (int m = -degree; m <= degree; ++m) {
+            const float coefficient = sign * static_cast<float>(
+                integerBesselJ(k, static_cast<float>(std::abs(m)) * phi));
+            if (k % 2 == 0)
+                z[k][degree + m][degree + m] = coefficient;
+            else if (m != 0)
+                z[k][degree + m][degree - m] = m < 0 ? coefficient : -coefficient;
         }
-
-        MatrixConvolution();
+        rotateBasis(z[k], basis.x, basis.inverseX, base, size, x[k]);
+        rotateBasis(z[k], basis.y, basis.inverseY, base, size, y[k]);
     }
 
-    for (int i = 0; i < NumAmbisonicsChannels; i++) {
-        // - - - - - Ausgabe - - - - - -
-        const auto firstPart = juce::jmin(
-            static_cast<std::size_t>(DspBlocksize),
-            earlyref_Buffersize - outBufferReadPosition);
-        if (activeConvolutionBank == nullptr) {
-            memcpy(Output[i],
-                   OutBuffer[i] + outBufferReadPosition,
-                   firstPart * sizeof(float)); //Verzögerung der Erstreflexionen
-
-            if (firstPart < static_cast<std::size_t>(DspBlocksize)) {
-                memcpy(Output[i] + firstPart,
-                       OutBuffer[i],
-                       (static_cast<std::size_t>(DspBlocksize) - firstPart) * sizeof(float));
-            }
-        }
-
-        //memcpy(Output[i], OutBuffer[i]+ (int) (EarlyrefDelayTime * Q/100.0), DspBlocksize * sizeof(float)); //Verzögerung der Erstreflexionen
-
-        Filter_InitialSample[i] = LowPass(Output[i],
-                                          FilterCoeffA.load(std::memory_order_relaxed),
-                                          FilterCoeffB.load(std::memory_order_relaxed),
-                                          Filter_InitialSample[i],
-                                          FilterBuffer,
-                                          DspBlocksize); //Lowpass Filterung
-        memcpy(Output[i], FilterBuffer, DspBlocksize * sizeof(float));
-        juce::FloatVectorOperations::multiply(Output[i], earlyrefVolume, DspBlocksize);
-
-        // - - - - - Vorbereitung für den nächsten Block - - - - -
-        if (activeConvolutionBank == nullptr) {
-            juce::FloatVectorOperations::clear(OutBuffer[i] + outBufferReadPosition,
-                                                static_cast<int>(firstPart));
-
-            if (firstPart < static_cast<std::size_t>(DspBlocksize)) {
-                juce::FloatVectorOperations::clear(
-                    OutBuffer[i],
-                    DspBlocksize - static_cast<int>(firstPart));
-            }
+    // Z has at most one nonzero entry per row and tap. Cache Y * X for
+    // each pair of offsets so applying Z needs only a lookup and a scale.
+    std::vector<float> yx(static_cast<size_t>(axis * axis * size * size));
+    for (int iy = 0; iy < axis; ++iy) {
+        for (int ix = 0; ix < axis; ++ix) {
+            auto* product = yx.data() + (iy * axis + ix) * size * size;
+            for (int row = 0; row < size; ++row)
+                for (int k = 0; k < size; ++k)
+                    for (int col = 0; col < size; ++col)
+                        product[row * size + col] += y[iy][row][k] * x[ix][k][col];
         }
     }
 
-    outBufferReadPosition = (outBufferReadPosition + static_cast<std::size_t>(DspBlocksize))
-        % earlyref_Buffersize;
-}
-
-/* === === === === === === === === === === === === === === === === === === === === === === === === === === === === === === === === */
-// Matrix Convolution
-/* === === === === === === === === === === === === === === === === === === === === === === === === === === === === === === === === */
-void EarlyRef:: MatrixConvolution() {
-    for (int b = 0; b < NumAmbisonicsChannels; ++b)
-        audioFft.forwardVdspCompatible(InBuffer[b], audioInputSpectrum[b]);
-
-    for (int m = 0; m < NumAmbisonicsChannels; m++) {
-        matrixOutputSpectrum[m].clear();
-
-        for (int b = 0; b < NumAmbisonicsChannels; b++) {
-            if (NonZeroEntriesXYZ[m][b] == 1) {
-                PortableRealFft::multiply(audioInputSpectrum[b],
-                                           fft_Rxyz[m][b],
-                                           matrixProductSpectrum);
-                PortableRealFft::add(matrixProductSpectrum, matrixOutputSpectrum[m]);
-            }
-        }
-
-        audioFft.inverseVdspCompatible(matrixOutputSpectrum[m], FFTconvBuffer1);
-        const auto firstPart = earlyref_Buffersize - outBufferReadPosition;
-        juce::FloatVectorOperations::addWithMultiply(OutBuffer[m] + outBufferReadPosition,
-                                                      FFTconvBuffer1,
-                                                      fftScale,
-                                                      static_cast<int>(firstPart));
-
-        if (firstPart < earlyref_Buffersize) {
-            juce::FloatVectorOperations::addWithMultiply(
-                OutBuffer[m],
-                FFTconvBuffer1 + firstPart,
-                fftScale,
-                static_cast<int>(earlyref_Buffersize - firstPart));
-        }
-    }
-}
-
-float EarlyRef:: h(float alpha, float beta, int lambda) {
-    return std::cos(juce::MathConstants<float>::halfPi * std::abs(lambda) + beta)
-        * static_cast<float>(integerBesselJ(std::abs(lambda),
-                                            static_cast<double>(std::abs(alpha))));
-}
-
-void EarlyRef:: fillhBuffer(float phi, int offset, int Q) {
-    int m, i, lambda;
-
-    for (i = 0; i < (AmbisonicsOrder * 2 + 1) * 2; i++) {
-        hBuffer[i].clear();
-    }
-
-    i = 0;
-
-    for (m = -AmbisonicsOrder; m <= AmbisonicsOrder; m++) {
-        for (lambda = 0; lambda <= offset * 2; lambda++) { // lambda = offset-1 :: Abschneiden der linksseitigen Teils
-            if (m < 0) {
-                *(hBuffer[i] + Q * lambda) = h(m * phi,
-                                               -juce::MathConstants<float>::halfPi,
-                                               lambda - offset);
-                //printf("lambda-offset=%i  m=%i  hBuffer[%i] = %f",lambda-offset,m,i,*(hBuffer[i]+Q*lambda));
-            } else if (m > 0) {
-                *(hBuffer[i] + Q * lambda) = h(m * phi, 0, lambda - offset);
-                //printf("lambda-offset=%i  m=%i  hBuffer[%i] = %f",lambda-offset,m,i,*(hBuffer[i]+Q*lambda));
-            } else {
-                *(hBuffer[i] + Q * lambda) = h(m * phi, 0, lambda - offset);
-                //printf("lambda-offset=%i  m=%i  hBuffer[%i] = %f",lambda-offset,m,i,*(hBuffer[i]+Q*lambda));
-            }
-        }
-
-        i++;
-
-        for (lambda = 0; lambda <= offset * 2; lambda++) {
-            if (m < 0) {
-                *(hBuffer[i] + Q * lambda) = h(m * phi, 0, lambda - offset);
-                //printf("lambda-offset=%i  m=%i  hBuffer[%i] = %f",lambda-offset,m,i,*(hBuffer[i]+Q*lambda));
-            } else if (m > 0) {
-                *(hBuffer[i] + Q * lambda) = h(m * phi,
-                                               juce::MathConstants<float>::halfPi,
-                                               lambda - offset);
-                //printf("lambda-offset=%i  m=%i  hBuffer[%i] = %f",lambda-offset,m,i,*(hBuffer[i]+Q*lambda));
-            } else {
-                *(hBuffer[i] + Q * lambda) = h(m * phi, 0, lambda - offset);
-                //printf("lambda-offset=%i  m=%i  hBuffer[%i] = %f",lambda-offset,m,i,*(hBuffer[i]+Q*lambda));
-            }
-        }
-
-        i++;
-    }
-}
-
-void EarlyRef:: CalculateRz(int QValue, float PhiValue) {
-    int l, m, i;
-
-    for (l = 0; l < NumAmbisonicsChannels; l++) {            // set Rz to zero
-        for (m = 0; m < NumAmbisonicsChannels; m++) {
-            Rz10[l][m].clear();
-            Rz13[l][m].clear();
-            Rz19[l][m].clear();
-        }
-    }
-
-    fillhBuffer(static_cast<float>(PhiValue / 360.0
-                                   * juce::MathConstants<double>::twoPi),
-                Trunc,
-                QValue);
-
-    i = 0;
-
-    for (l = 0; l <= AmbisonicsOrder; l++) {
-        for (m = -l; m <= l; m++) {
-            memcpy(Rz10[l * (l + 1) + m][l * (l + 1) + std::abs(m)], hBuffer[(m + AmbisonicsOrder) * 2], earlyref_Buffersize * sizeof(float));
-            memcpy(Rz10[l * (l + 1) + m][l * (l + 1) - std::abs(m)], hBuffer[(m + AmbisonicsOrder) * 2 + 1], earlyref_Buffersize * sizeof(float));
-        }
-    }
-
-    fillhBuffer(static_cast<float>(PhiValue / 360.0
-                                   * juce::MathConstants<double>::twoPi),
-                Trunc,
-                static_cast<int>(QValue * Qy));
-    i = 0;
-
-    for (l = 0; l <= AmbisonicsOrder; l++) {
-        for (m = -l; m <= l; m++) {
-            memcpy(Rz13[l * (l + 1) + m][l * (l + 1) + std::abs(m)], hBuffer[(m + AmbisonicsOrder) * 2], earlyref_Buffersize * sizeof(float));
-            memcpy(Rz13[l * (l + 1) + m][l * (l + 1) - std::abs(m)], hBuffer[(m + AmbisonicsOrder) * 2 + 1], earlyref_Buffersize * sizeof(float));
-        }
-    }
-
-    fillhBuffer(static_cast<float>(PhiValue / 360.0
-                                   * juce::MathConstants<double>::twoPi),
-                Trunc,
-                static_cast<int>(QValue * Qx));
-    i = 0;
-
-    for (l = 0; l <= AmbisonicsOrder; l++) {
-        for (m = -l; m <= l; m++) {
-            memcpy(Rz19[l * (l + 1) + m][l * (l + 1) + std::abs(m)], hBuffer[(m + AmbisonicsOrder) * 2], earlyref_Buffersize * sizeof(float));
-            memcpy(Rz19[l * (l + 1) + m][l * (l + 1) - std::abs(m)], hBuffer[(m + AmbisonicsOrder) * 2 + 1], earlyref_Buffersize * sizeof(float));
-        }
-    }
-
-    CheckforNonZeroEntriesZ();
-}
-
-/* === === === === === === === === === === === === === === === === === === === === === === === === === === === === === === === === */
-// Calculate Rx
-/* === === === === === === === === === === === === === === === === === === === === === === === === === === === === === === === === */
-void EarlyRef:: CalculateRx() {
-    int a, b, i;
-
-    i = 0;
-
-    for (a = 0; a < NumAmbisonicsChannels; a++) {            // set DummyMatrix to zero
-        for (b = 0; b < NumAmbisonicsChannels; b++) {
-            DummyMatrix1[a][b].clear();
-        }
-    }
-
-    // ::::: Rxz*Rz ::::: //
-
-    for (a = 0; a < NumAmbisonicsChannels; a++) {            //Multiplication
-        for (b = 0; b < NumAmbisonicsChannels; b++) {
-            for (i = 0; i < NumAmbisonicsChannels; i++) {
-                //if (NonZeroEntriesZ[i][b]==1) {
-
-                juce::FloatVectorOperations::addWithMultiply(DummyMatrix1[a][b],
-                                                              Rz19[i][b],
-                                                              Rxz[a][i],
-                                                              earlyref_Buffersize);
-                //}
-            }
-        }
-    }
-
-    for (a = 0; a < NumAmbisonicsChannels; a++) {            //Copy results to Rx
-        for (b = 0; b < NumAmbisonicsChannels; b++) {
-            memcpy(Rx[a][b], DummyMatrix1[a][b], earlyref_Buffersize * sizeof(float));
-        }
-    }
-
-    // ::::: (Rxz*Rz)*Rzx ::::: //
-
-    for (a = 0; a < NumAmbisonicsChannels; a++) {            // set DummyMatrix to zero
-        for (b = 0; b < NumAmbisonicsChannels; b++) {
-            DummyMatrix1[a][b].clear();
-        }
-    }
-
-    for (a = 0; a < NumAmbisonicsChannels; a++) {            //Multiplication
-        for (b = 0; b < NumAmbisonicsChannels; b++) {
-            for (i = 0; i < NumAmbisonicsChannels; i++) {
-                juce::FloatVectorOperations::addWithMultiply(DummyMatrix1[a][b],
-                                                              Rx[a][i],
-                                                              Rzx[i][b],
-                                                              earlyref_Buffersize);
-            }
-        }
-    }
-
-    for (a = 0; a < NumAmbisonicsChannels; a++) {            //Copy results to Rx
-        for (b = 0; b < NumAmbisonicsChannels; b++) {
-            memcpy(Rx[a][b], DummyMatrix1[a][b], earlyref_Buffersize * sizeof(float));
-        }
-    }
-
-    CheckforNonZeroEntriesX();
-}
-
-/* === === === === === === === === === === === === === === === === === === === === === === === === === === === === === === === === */
-// Calculate Ry
-/* === === === === === === === === === === === === === === === === === === === === === === === === === === === === === === === === */
-void EarlyRef:: CalculateRy() {
-    int a, b, i;
-
-    i = 0;
-
-    for (a = 0; a < NumAmbisonicsChannels; a++) {            // set DummyMatrix to zero
-        for (b = 0; b < NumAmbisonicsChannels; b++) {
-            DummyMatrix1[a][b].clear();
-        }
-    }
-
-    // ::::: Rxz*Rz ::::: //
-
-    for (a = 0; a < NumAmbisonicsChannels; a++) {            //Multiplication
-        for (b = 0; b < NumAmbisonicsChannels; b++) {
-            for (i = 0; i < NumAmbisonicsChannels; i++) {
-                juce::FloatVectorOperations::addWithMultiply(DummyMatrix1[a][b],
-                                                              Rz13[i][b],
-                                                              Ryz[a][i],
-                                                              earlyref_Buffersize);
-            }
-        }
-    }
-
-    for (a = 0; a < NumAmbisonicsChannels; a++) {            //Copy results to Rx
-        for (b = 0; b < NumAmbisonicsChannels; b++) {
-            memcpy(Ry[a][b], DummyMatrix1[a][b], earlyref_Buffersize * sizeof(float));
-        }
-    }
-
-    // ::::: (Rxz*Rz)*Rzx ::::: //
-
-    for (a = 0; a < NumAmbisonicsChannels; a++) {            // set DummyMatrix to zero
-        for (b = 0; b < NumAmbisonicsChannels; b++) {
-            DummyMatrix1[a][b].clear();
-        }
-    }
-
-    for (a = 0; a < NumAmbisonicsChannels; a++) {            //Multiplication
-        for (b = 0; b < NumAmbisonicsChannels; b++) {
-            for (i = 0; i < NumAmbisonicsChannels; i++) {
-                juce::FloatVectorOperations::addWithMultiply(DummyMatrix1[a][b],
-                                                              Ry[a][i],
-                                                              Rzy[i][b],
-                                                              earlyref_Buffersize);
-            }
-        }
-    }
-
-    for (a = 0; a < NumAmbisonicsChannels; a++) {            //Copy results to Rx
-        for (b = 0; b < NumAmbisonicsChannels; b++) {
-            memcpy(Ry[a][b], DummyMatrix1[a][b], earlyref_Buffersize * sizeof(float));
-        }
-    }
-
-    CheckforNonZeroEntriesY();
-}
-
-void EarlyRef:: CalculateRxyz() {
-    for (int a = 0; a < NumAmbisonicsChannels; ++a) {
-        for (int b = 0; b < NumAmbisonicsChannels; ++b) {
-            fft_Rx[a][b].clear();
-            fft_Ry[a][b].clear();
-            fft_Rz[a][b].clear();
-            fft_Rxyz_TEMP[a][b].clear();
-
-            matrixFft.forwardVdspCompatible(Rx[a][b], fft_Rx[a][b]);
-            matrixFft.forwardVdspCompatible(Ry[a][b], fft_Ry[a][b]);
-            matrixFft.forwardVdspCompatible(Rz10[a][b], fft_Rz[a][b]);
-        }
-    }
-
-    for (int a = 0; a < NumAmbisonicsChannels; ++a) {
-        for (int b = 0; b < NumAmbisonicsChannels; ++b) {
-            for (int c = 0; c < NumAmbisonicsChannels; ++c) {
-                if (NonZeroEntriesZ[a][c] == 1 && NonZeroEntriesY[c][b] == 1) {
-                    PortableRealFft::multiply(fft_Rz[a][c],
-                                              fft_Ry[c][b],
-                                              matrixProductSpectrum);
-                    PortableRealFft::add(matrixProductSpectrum, fft_Rxyz_TEMP[a][b]);
+    // Rounding X and Y independently can put the nominal crop one sample
+    // past the rotation centre (e.g. Q=202), dropping the entire W route.
+    // Keep the odd phase and move the crop back two samples in those cases.
+    const int origin = Trunc * (dx + dy + q);
+    const int crop = std::min((reflectionLength(q) - 11) | 1, origin - 1);
+    const int centre = origin - crop;
+    const int length = centre + radius * (dx + dy + q) + 1;
+    const int limit = degree <= ReferenceOrder ? std::min(length, 16384 - crop) : length;
+    std::vector<float> impulse;
+    for (int row = 0; row < size; ++row) {
+        for (int col = 0; col < size; ++col) {
+            impulse.assign(static_cast<size_t>(limit), 0.0f);
+            for (int iz = -radius; iz <= radius; ++iz) {
+                const int index = iz % 2 == 0 ? row : size - 1 - row;
+                const float amplitude = 0.25f * z[std::abs(iz)][row][index];
+                if (amplitude == 0.0f)
+                    continue;
+                for (int iy = -radius; iy <= radius; ++iy) {
+                    const int start = centre + iz * q + iy * dy;
+                    const auto* data = yx.data() + std::abs(iy) * axis * size * size + index * size + col;
+                    for (int ix = -radius; ix <= radius; ++ix) {
+                        const int position = start + ix * dx;
+                        if (position >= 0 && position < limit)
+                            impulse[static_cast<size_t>(position)] += amplitude * data[std::abs(ix) * size * size];
+                    }
                 }
             }
-        }
-    }
 
-    for (int a = 0; a < NumAmbisonicsChannels; ++a)
-        for (int b = 0; b < NumAmbisonicsChannels; ++b)
-            fft_Rz[a][b].clear();
-
-    for (int a = 0; a < NumAmbisonicsChannels; ++a) {
-        for (int b = 0; b < NumAmbisonicsChannels; ++b) {
-            for (int c = 0; c < NumAmbisonicsChannels; ++c) {
-                if (NonZeroEntriesX[c][b] == 1) {
-                    PortableRealFft::multiply(fft_Rx[c][b],
-                                              fft_Rxyz_TEMP[a][c],
-                                              matrixProductSpectrum);
-                    PortableRealFft::add(matrixProductSpectrum, fft_Rz[a][b]);
+            // Avoid storing partitions made up entirely of tiny products
+            // of high-order coefficients. Limit discarded tail energy to
+            // -100 dB relative to this particular route.
+            if (degree > ReferenceOrder) {
+                double energy = 0.0;
+                for (float v : impulse)
+                    energy += static_cast<double>(v) * v;
+                double available = energy * 1.0e-10;
+                while (!impulse.empty()) {
+                    const double v = impulse.back();
+                    available -= v * v;
+                    if (available < 0.0)
+                        break;
+                    impulse.pop_back();
                 }
             }
-        }
-    }
-
-    OnsetLength = static_cast<int>(Q_TEMP * (1.0f + Qx + Qy) * Trunc);
-    const auto nominalOnsetOffset = static_cast<std::size_t>(
-        juce::jmax(0, OnsetLength - 10));
-
-    // The old vDSP path read this data as DSPComplex pairs. Preserve its
-    // observed odd-sample crop phase, retaining the preceding sample whenever
-    // the nominal offset is even.
-    const auto onsetOffset = nominalOnsetOffset
-        - static_cast<std::size_t>((nominalOnsetOffset & 1U) == 0U);
-
-    for (int a = 0; a < NumAmbisonicsChannels; ++a) {
-        for (int b = 0; b < NumAmbisonicsChannels; ++b) {
-            matrixFft.inverseVdspCompatible(fft_Rz[a][b], Rxyz[a][b]);
-            juce::FloatVectorOperations::multiply(Rxyz[a][b],
-                                                   fftScale * 8.0f,
-                                                   earlyref_Buffersize);
-
-            jassert(onsetOffset + earlyref_Buffersize <= Rxyz[a][b].size());
-            matrixFft.forwardVdspCompatible(Rxyz[a][b] + onsetOffset, fft_Rz[a][b]);
-        }
-    }
-
-    for (int a = 0; a < NumAmbisonicsChannels; ++a)
-        for (int b = 0; b < NumAmbisonicsChannels; ++b)
-            PortableRealFft::copy(fft_Rz[a][b], fft_Rxyz_TEMP[a][b]);
-
-    CheckforNonZeroEntriesXYZ();
-    buildPendingConvolutionBank(onsetOffset);
-}
-
-void EarlyRef::buildPendingConvolutionBank(std::size_t onsetOffset) {
-    if (!UsePartitionedRuntimeConvolution) {
-        juce::ignoreUnused(onsetOffset);
-        return;
-    }
-
-    if (preparedSampleRate <= 0.0 || preparedMaximumBlockSize <= 0)
-        return;
-
-    auto bank = std::make_unique<PartitionedConvolutionBank>(
-        preparedSampleRate,
-        preparedMaximumBlockSize,
-        NumAmbisonicsChannels,
-        NumAmbisonicsChannels);
-
-    for (int output = 0; output < NumAmbisonicsChannels; ++output) {
-        for (int input = 0; input < NumAmbisonicsChannels; ++input) {
-            if (NonZeroEntriesXYZ_TEMP[output][input] == 1) {
-                // Rxyz contains twice the ordinary time-domain impulse. The
-                // old runtime FFT path contributes another factor of 1/8.
-                bank->addRoute(input,
-                               output,
-                               Rxyz[output][input] + onsetOffset,
-                               earlyref_Buffersize,
-                               0.125f);
-            }
-        }
-    }
-
-    bank->prepare();
-    pendingConvolutionBank = std::move(bank);
-}
-
-void EarlyRef::CheckforNonZeroEntriesX() {
-    int a, b, i, o;
-
-    for (a = 0; a < NumAmbisonicsChannels; a++) {
-        for (b = 0; b < NumAmbisonicsChannels; b++) { //reset Checkzeros
-            NonZeroEntriesX[a][b] = 0;
-        }
-    }
-
-    o = 0;
-
-    for (a = 0; a < NumAmbisonicsChannels; a++) {
-        for (b = 0; b < NumAmbisonicsChannels; b++) {
-            for (i = 0; i <= (Trunc * 2 + 1); i++) {
-                if (fabsf(*(Rx[a][b] + i * (int)(Q_TEMP * Qx))) >= 0.000001) {
-                    NonZeroEntriesX[a][b] = 1;
-                    //printf("Rx%i%i : %f\n", a,b,*(Rx[a][b]+i*(int)(Q_TEMP*Qx)));
-                    break;
-                }
-            }
+            emit(base + col, base + row, impulse);
         }
     }
 }
-
-void EarlyRef::CheckforNonZeroEntriesY() {
-    int a, b, i, o;
-
-    for (a = 0; a < NumAmbisonicsChannels; a++) {
-        for (b = 0; b < NumAmbisonicsChannels; b++) { //reset Checkzeros
-            NonZeroEntriesY[a][b] = 0;
-        }
-    }
-
-    o = 0;
-
-    for (a = 0; a < NumAmbisonicsChannels; a++) {
-        for (b = 0; b < NumAmbisonicsChannels; b++) {
-            for (i = 0; i <= (Trunc * 2 + 1); i++) {
-                if (fabsf(*(Ry[a][b] + i * (int)(Q_TEMP * Qy))) >= 0.000001) {
-                    NonZeroEntriesY[a][b] = 1;
-                    //printf("Ry%i%i : %f\n", a,b,*(Ry[a][b]+i*(int)(Q_TEMP*Qy)));
-
-                    break;
-                }
-            }
-        }
-    }
 }
 
-void EarlyRef::CheckforNonZeroEntriesZ() {
-    int a, b, i, o;
+std::shared_ptr<const ScheduledConvolution::Filters> designEarlyReflections(int order, int q)
+{
+    if (order < MinAmbisonicsOrder || order > MaxAmbisonicsOrder || q < Qmin || q > Qmax)
+        throw std::invalid_argument("Unsupported AmbVerb order or reflection spacing");
 
-    for (a = 0; a < NumAmbisonicsChannels; a++) {
-        for (b = 0; b < NumAmbisonicsChannels; b++) { //reset Checkzeros
-            NonZeroEntriesZ[a][b] = 0;
-        }
+    // The spectra are immutable, whereas every processor needs its own
+    // input history and overlap. Only preparation and the worker touch this
+    // cache. Weak references release the large bins with the last user.
+    using Bank = const ScheduledConvolution::Filters;
+    static std::array<std::weak_ptr<Bank>, (MaxAmbisonicsOrder + 1) * (Qmax - Qmin + 1)> cache;
+    static std::mutex cacheLock;
+    auto& entry = cache[static_cast<size_t>(order * (Qmax - Qmin + 1) + q - Qmin)];
+    {
+        const std::lock_guard<std::mutex> guard(cacheLock);
+        if (auto existing = entry.lock())
+            return existing;
     }
 
-    o = 0;
+    const int channels = channelCountForOrder(order);
+    auto filters = std::make_shared<ScheduledConvolution::Filters>(
+        channels, channels, earlyPartitionSize(q), earlyWorkWindow(q));
+    juce::dsp::FFT designFft(filters->fftOrder());
+    for (int degree = 0; degree <= order; ++degree)
+        addDegree(degree, q, [&](int input, int output, const std::vector<float>& impulse) {
+            filters->addRoute(input, output, impulse, designFft);
+        });
 
-    for (a = 0; a < NumAmbisonicsChannels; a++) {
-        for (b = 0; b < NumAmbisonicsChannels; b++) {
-            for (i = 0; i <= (Trunc * 2 + 1); i++) {
-                if (fabsf(*(Rz10[a][b] + i * Q_TEMP)) >= 0.000001) {
-                    NonZeroEntriesZ[a][b] = 1;
-                    //printf("Rz%i%i : %f\n", a,b,*(Rz10[a][b]+i*(int)(Q_TEMP)));
-
-                    break;
-                }
-            }
-        }
-    }
+    const std::lock_guard<std::mutex> guard(cacheLock);
+    if (auto existing = entry.lock())
+        return existing;
+    entry = filters;
+    return filters;
 }
 
-void EarlyRef::CheckforNonZeroEntriesXYZ() {
-    int a, b, i, o;
+EarlyProbe designEarlyProbe(int q)
+{
+    if (q < Qmin || q > Qmax)
+        throw std::invalid_argument("Unsupported AmbVerb probe spacing");
 
-    for (a = 0; a < NumAmbisonicsChannels; a++) {
-        for (b = 0; b < NumAmbisonicsChannels; b++) { //reset Checkzeros
-            NonZeroEntriesXYZ_TEMP[a][b] = 0;
-        }
-    }
-
-    o = 0;
-
-    for (a = 0; a < NumAmbisonicsChannels; a++) {
-        for (b = 0; b < NumAmbisonicsChannels; b++) {
-            for (i = 0; i < static_cast<int>(fft_Rxyz_TEMP[a][b].getNumBins()); i++) {
-                if ((std::abs(fft_Rxyz_TEMP[a][b].real(static_cast<std::size_t>(i)))
-                     >= 0.000001f)
-                    || (std::abs(fft_Rxyz_TEMP[a][b].imag(static_cast<std::size_t>(i)))
-                        >= 0.000001f)) {
-                    NonZeroEntriesXYZ_TEMP[a][b] = 1;
-                    break;
-                }
-            }
-        }
-    }
-}
-
-void EarlyRef:: CalculateRotationMatrices(int QValue, float PhiValue) {
-    Q_TEMP = QValue;
-    CalculateRz(QValue, PhiValue);
-    CalculateRx();
-    CalculateRy();
-    CalculateRxyz();
-}
-
-void EarlyRef::  UnlockRotationMatrixForCalculaion() {
-    if (!matrixReady.load(std::memory_order_acquire))
-        return;
-
-    const juce::SpinLock::ScopedTryLockType lock(matrixLock);
-
-    if (!lock.isLocked())
-        return;
-
-    for (int a = 0; a < NumAmbisonicsChannels; a++) {
-        for (int b = 0; b < NumAmbisonicsChannels; b++) {
-            fft_Rxyz_TEMP[a][b].swapWith(fft_Rxyz[a][b]);
-            NonZeroEntriesXYZ[a][b] = NonZeroEntriesXYZ_TEMP[a][b];
-        }
-    }
-
-    if (pendingConvolutionBank != nullptr)
-        activeConvolutionBank.swap(pendingConvolutionBank);
-
-    Q = Q_TEMP;
-    matrixReady.store(false, std::memory_order_release);
-}
-
-bool EarlyRef::readTransformationMatrices(std::string_view rxz,
-                                          std::string_view rzx,
-                                          std::string_view ryz,
-                                          std::string_view rzy) {
-    auto parse = [](std::string_view text,
-                    float (&target)[NumAmbisonicsChannels][NumAmbisonicsChannels]) {
-        std::istringstream input { std::string { text } };
-
-        for (auto& row : target) {
-            for (auto& value : row) {
-                if (!(input >> value))
-                    return false;
-            }
-        }
-
-        float unexpectedValue = 0.0f;
-        return !(input >> unexpectedValue);
-    };
-
-    return parse(rxz, Rxz)
-        && parse(rzx, Rzx)
-        && parse(ryz, Ryz)
-        && parse(rzy, Rzy);
-}
-
-float EarlyRef::LowPass(float *LP_Input, double LP_g, double LP_p, float LP_initialSample, float *LP_FilterBuffer, const int LP_Blocksize) {
-    *LP_FilterBuffer = (*LP_Input) * LP_g + LP_initialSample * LP_p;
-
-    for (int n = 1; n < LP_Blocksize; n++) {
-        *(LP_FilterBuffer + n) =  *(LP_Input + n) * LP_g  + *(LP_FilterBuffer + n - 1) * LP_p;
-    }
-
-    return *(LP_FilterBuffer + LP_Blocksize - 1);
-}
-
-void EarlyRef:: set_RotAngle(float f) {
-    const juce::SpinLock::ScopedLockType lock(matrixLock);
-    Phi = static_cast<int>(std::lround(f));
-    CalculateRotationMatrices(Q, f);
-    matrixReady.store(true, std::memory_order_release);
-}
-
-void EarlyRef:: set_Q(float f) {
-    if (f < 1.0f || f > static_cast<float>(Qmax)) {
-        return;
-    }
-
-    const juce::SpinLock::ScopedLockType lock(matrixLock);
-    CalculateRotationMatrices(f, Phi);
-    matrixReady.store(true, std::memory_order_release);
-}
-
-void EarlyRef:: set_EarlyrefVolume(float Value) {
-    Value = juce::jlimit(0.0f, 1.0f, Value);
-
-    if (Value == 0) {
-        earlyrefVolume = 0;
-    } else {
-        earlyrefVolume = 0.01 * exp(4.605170 * Value);
-    }
+    EarlyProbe probe;
+    for (int degree = 0; degree <= 1; ++degree)
+        addDegree(degree, q, [&](int input, int output, const std::vector<float>& impulse) {
+            if (input < 2)
+                probe[static_cast<size_t>(output)] = impulse;
+        });
+    return probe;
 }

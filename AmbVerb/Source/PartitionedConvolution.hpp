@@ -3,347 +3,195 @@
 #include <juce_dsp/juce_dsp.h>
 
 #include <algorithm>
-#include <cmath>
-#include <cstddef>
-#include <cstring>
-#include <stdexcept>
-#include <utility>
+#include <cstdint>
+#include <memory>
 #include <vector>
 
-#include "BufferStorage.hpp"
+#include "CompilationFlags.h"
+#include "PortableDsp.hpp"
 
-// Zero-latency, uniformly partitioned MIMO convolution. All routes share the
-// input FFTs and each output is transformed back only once. Calls may contain
-// any number of samples up to the maximum block size supplied at construction.
-class PartitionedConvolutionBank
+// Collect a frame, spread its transforms and products across the next
+// frame, then play the result. Both the early reflections and the delayed
+// part of the FDN correction can afford this latency within their delays.
+class ScheduledConvolution
 {
 public:
-    PartitionedConvolutionBank(double sampleRateIn,
-                               int maximumBlockSizeIn,
-                               int numberOfInputsIn,
-                               int numberOfOutputsIn)
-        : sampleRate(sampleRateIn),
-          maximumBlockSize(maximumBlockSizeIn),
-          numberOfInputs(numberOfInputsIn),
-          numberOfOutputs(numberOfOutputsIn),
-          partitionSize(static_cast<std::size_t>(
-              juce::nextPowerOfTwo(maximumBlockSizeIn))),
-          fftSize(2 * partitionSize),
-          numberOfBins(fftSize / 2 + 1),
-          fft(static_cast<int>(std::log2(fftSize)))
+    struct Filters
     {
-        if (sampleRate <= 0.0
-            || maximumBlockSize <= 0
-            || numberOfInputs <= 0
-            || numberOfOutputs <= 0)
-            throw std::invalid_argument("Invalid partitioned convolution configuration");
-    }
+        Filters(int channels, int partition) : Filters(channels, channels, partition) {}
 
-    void addRoute(int inputChannel,
-                  int outputChannel,
-                  const float* impulseResponse,
-                  std::size_t impulseResponseLength,
-                  float gain = 1.0f)
-    {
-        if (prepared
-            || inputChannel < 0
-            || inputChannel >= numberOfInputs
-            || outputChannel < 0
-            || outputChannel >= numberOfOutputs
-            || impulseResponse == nullptr
-            || impulseResponseLength == 0)
-            throw std::invalid_argument("Invalid partitioned convolution route");
-
-        Route route;
-        route.inputChannel = inputChannel;
-        route.outputChannel = outputChannel;
-        const auto routePartitions = (impulseResponseLength + partitionSize - 1)
-            / partitionSize;
-        route.impulseSpectra.reserve(routePartitions);
-
-        for (std::size_t partition = 0; partition < routePartitions; ++partition) {
-            FloatBuffer spectrum(2 * fftSize);
-            FloatBuffer transformWorkspace(2 * fftSize);
-            spectrum.clear();
-            transformWorkspace.clear();
-            const auto inputOffset = partition * partitionSize;
-            const auto samplesToCopy = std::min(partitionSize,
-                                                impulseResponseLength - inputOffset);
-            std::memcpy(transformWorkspace.get(),
-                        impulseResponse + inputOffset,
-                        samplesToCopy * sizeof(float));
-
-            juce::FloatVectorOperations::multiply(transformWorkspace.get(),
-                                                   gain,
-                                                   static_cast<int>(samplesToCopy));
-
-            fft.performRealOnlyForwardTransform(transformWorkspace.get(), true);
-            convertInterleavedToSplit(transformWorkspace, spectrum);
-            route.impulseSpectra.push_back(std::move(spectrum));
+        Filters(int numInputs, int numOutputs, int partition, int workWindow = 0)
+            : inputs(numInputs), window(workWindow == 0 ? partition : workWindow),
+              period(static_cast<size_t>(partition)), rows(static_cast<size_t>(numOutputs))
+        {
+            jassert(numInputs > 0 && numOutputs > 0 && juce::isPowerOfTwo(partition));
+            jassert(window > 0 && window <= partition);
         }
 
-        numberOfPartitions = std::max(numberOfPartitions, routePartitions);
-        routes.push_back(std::move(route));
-    }
+        [[nodiscard]] int fftOrder() const noexcept
+        {
+            return juce::findHighestSetBit(static_cast<juce::uint32>(2 * period));
+        }
 
-    void prepare()
+        // Called only during filter design, in ascending input order per row.
+        void addRoute(int input, int output, const std::vector<float>& impulse,
+                      juce::dsp::FFT& designFft)
+        {
+            jassert(juce::isPositiveAndBelow(input, inputs));
+            jassert(juce::isPositiveAndBelow(output, static_cast<int>(rows.size())));
+            ambverb::dsp::partitionImpulse(impulse.data(), impulse.size(), 1.0f, period, designFft,
+                [&](size_t offset, std::vector<float> bins) {
+                    const int lag = static_cast<int>(offset);
+                    rows[static_cast<size_t>(output)].push_back({ input, lag, std::move(bins) });
+                    historyLength = std::max(historyLength, lag + 1);
+                    ++products;
+                });
+        }
+
+        struct Partition
+        {
+            int input;
+            int lag;
+            std::vector<float> bins;
+        };
+        const int inputs, window;
+        const size_t period;
+        std::vector<std::vector<Partition>> rows;
+        int historyLength = 1;
+        int products = 0;
+    };
+
+    explicit ScheduledConvolution(std::shared_ptr<const Filters> impulse)
+        : filters(std::move(impulse)),
+          inputs(filters->inputs), outputs(static_cast<int>(filters->rows.size())),
+          frameSize(static_cast<int>(filters->period)),
+          totalWork(filters->products + (inputs + outputs) * transformCost),
+          fft(filters->fftOrder()),
+          history(inputs * filters->historyLength, 2 * (frameSize + 1)),
+          hasSignal(static_cast<size_t>(history.getNumChannels())),
+          collecting(inputs, frameSize), previous(inputs, frameSize),
+          playing(outputs, frameSize), next(outputs, frameSize), overlap(outputs, frameSize),
+          scratch(4 * filters->period), accumulator(2 * (filters->period + 1))
     {
-        numberOfPartitions = std::max<std::size_t>(1, numberOfPartitions);
-        inputTime.resize(static_cast<std::size_t>(numberOfInputs));
-        inputTransformWorkspace.resize(static_cast<std::size_t>(numberOfInputs));
-        inputHistory.resize(static_cast<std::size_t>(numberOfInputs));
-
-        for (int input = 0; input < numberOfInputs; ++input) {
-            inputTime[static_cast<std::size_t>(input)].allocate(2 * fftSize);
-            inputTransformWorkspace[static_cast<std::size_t>(input)].allocate(2 * fftSize);
-            auto& history = inputHistory[static_cast<std::size_t>(input)];
-            history.reserve(numberOfPartitions);
-
-            for (std::size_t partition = 0;
-                 partition < numberOfPartitions;
-                 ++partition)
-                history.emplace_back(2 * fftSize);
-        }
-
-        outputSpectrum.resize(static_cast<std::size_t>(numberOfOutputs));
-        tailSpectrum.resize(static_cast<std::size_t>(numberOfOutputs));
-        outputTime.resize(static_cast<std::size_t>(numberOfOutputs));
-        overlap.resize(static_cast<std::size_t>(numberOfOutputs));
-
-        for (int output = 0; output < numberOfOutputs; ++output) {
-            outputSpectrum[static_cast<std::size_t>(output)].allocate(2 * fftSize);
-            tailSpectrum[static_cast<std::size_t>(output)].allocate(2 * fftSize);
-            outputTime[static_cast<std::size_t>(output)].allocate(2 * fftSize);
-            overlap[static_cast<std::size_t>(output)].allocate(partitionSize);
-        }
-
-        prepared = true;
         reset();
     }
 
+    [[nodiscard]] int latency() const noexcept { return frameSize + filters->window; }
+
     void reset() noexcept
     {
-        for (auto& buffer : inputTime)
-            buffer.clear();
-
-        for (auto& buffer : inputTransformWorkspace)
-            buffer.clear();
-
-        for (auto& channelHistory : inputHistory)
-            for (auto& buffer : channelHistory)
-                buffer.clear();
-
-        for (auto* buffers : { &outputSpectrum, &tailSpectrum, &outputTime, &overlap })
-            for (auto& buffer : *buffers)
-                buffer.clear();
-
-        currentPartition = 0;
-        inputPosition = 0;
+        for (auto* buffer : { &history, &collecting, &previous, &playing, &next, &overlap })
+            buffer->clear();
+        std::fill(hasSignal.begin(), hasSignal.end(), 0);
+        position = historyHead = 0;
+        startFrame();
     }
 
-    void process(const float* const inputs[],
-                 float* const outputs[],
-                 int numSamples) noexcept
+    void process(const float* const* input, float* const* output, int samples) noexcept
     {
-        jassert(prepared
-                && inputs != nullptr
-                && outputs != nullptr
-                && numSamples > 0
-                && numSamples <= maximumBlockSize);
+        for (int offset = 0; offset < samples;) {
+            // The output frame can start part-way through the collection
+            // frame. Stop at that boundary before swapping playback buffers.
+            const int window = filters->window;
+            const bool computing = position < window;
+            const int read = position - window + (computing ? frameSize : 0);
+            const int count = std::min(samples - offset, (computing ? window : frameSize) - position);
+            for (int ch = 0; ch < inputs; ++ch)
+                std::copy_n(input[ch] + offset, count, collecting.getWritePointer(ch, position));
+            for (int ch = 0; ch < outputs; ++ch)
+                std::copy_n(playing.getReadPointer(ch, read), count, output[ch] + offset);
 
-        if (!prepared
-            || inputs == nullptr
-            || outputs == nullptr
-            || numSamples <= 0
-            || numSamples > maximumBlockSize)
-            return;
-
-        for (int output = 0; output < numberOfOutputs; ++output)
-            juce::FloatVectorOperations::clear(outputs[output], numSamples);
-
-        std::size_t samplesProcessed = 0;
-        const auto requestedSamples = static_cast<std::size_t>(numSamples);
-
-        while (samplesProcessed < requestedSamples) {
-            const bool startsNewPartition = inputPosition == 0;
-            const auto samplesThisTime = std::min(requestedSamples - samplesProcessed,
-                                                  partitionSize - inputPosition);
-
-            transformInputs(inputs, samplesProcessed, samplesThisTime);
-
-            if (startsNewPartition)
-                calculateTailSpectra();
-
-            calculateCurrentOutputSpectra();
-
-            for (int output = 0; output < numberOfOutputs; ++output) {
-                const auto outputIndex = static_cast<std::size_t>(output);
-                auto& time = outputTime[outputIndex];
-                convertSplitToInterleaved(outputSpectrum[outputIndex], time);
-                fft.performRealOnlyInverseTransform(time.get());
-                juce::FloatVectorOperations::add(outputs[output] + samplesProcessed,
-                                                  time.get() + inputPosition,
-                                                  overlap[outputIndex].get() + inputPosition,
-                                                  static_cast<int>(samplesThisTime));
+            offset += count;
+            position += count;
+            if (computing)
+                advance(position * totalWork / window);
+            if (position == window) {
+                jassert(outputChannel == outputs);
+                std::swap(playing, next);
             }
-
-            inputPosition += samplesThisTime;
-            samplesProcessed += samplesThisTime;
-
-            if (inputPosition == partitionSize)
-                finishPartition();
+            if (position == frameSize) {
+                std::swap(collecting, previous);
+                position = 0;
+                historyHead = historyHead == 0 ? filters->historyLength - 1 : historyHead - 1;
+                startFrame();
+            }
         }
     }
-
-    [[nodiscard]] std::size_t getNumRoutes() const noexcept { return routes.size(); }
-    [[nodiscard]] std::size_t getPartitionSize() const noexcept { return partitionSize; }
 
 private:
-    struct Route
-    {
-        int inputChannel = 0;
-        int outputChannel = 0;
-        std::vector<FloatBuffer> impulseSpectra;
-    };
+    // Relative costs only control scheduling, never the numerical result.
+    static constexpr int transformCost = 8;
 
-    void transformInputs(const float* const inputs[],
-                         std::size_t sourceOffset,
-                         std::size_t numSamples) noexcept
+    void startFrame() noexcept
     {
-        for (int input = 0; input < numberOfInputs; ++input) {
-            auto& time = inputTime[static_cast<std::size_t>(input)];
-            std::memcpy(time.get() + inputPosition,
-                        inputs[input] + sourceOffset,
-                        numSamples * sizeof(float));
-            auto& workspace = inputTransformWorkspace[static_cast<std::size_t>(input)];
-            std::memcpy(workspace.get(), time.get(), 2 * fftSize * sizeof(float));
-            fft.performRealOnlyForwardTransform(workspace.get(), true);
-            auto& spectrum = inputHistory[static_cast<std::size_t>(input)]
-                                              [currentPartition];
-            convertInterleavedToSplit(workspace, spectrum);
-        }
+        inputChannel = outputChannel = work = 0;
+        activeRow = false;
+        product = 0;
+        std::fill(accumulator.begin(), accumulator.end(), 0.0f);
     }
 
-    void calculateTailSpectra() noexcept
+    void advance(int target) noexcept
     {
-        for (auto& spectrum : tailSpectrum)
-            spectrum.clear();
-
-        for (const auto& route : routes) {
-            const auto routePartitions = route.impulseSpectra.size();
-
-            for (std::size_t partition = 1;
-                 partition < routePartitions;
-                 ++partition) {
-                const auto historyPartition = (currentPartition + partition)
-                    % numberOfPartitions;
-                multiplyAndAccumulate(
-                    inputHistory[static_cast<std::size_t>(route.inputChannel)]
-                                [historyPartition],
-                    route.impulseSpectra[partition],
-                    tailSpectrum[static_cast<std::size_t>(route.outputChannel)]);
+        while (work < target) {
+            if (inputChannel < inputs) {
+                const int slot = historyHead * inputs + inputChannel;
+                const auto* samples = previous.getReadPointer(inputChannel);
+                const bool present = std::any_of(samples, samples + frameSize,
+                                                  [](float v) { return v != 0.0f; });
+                hasSignal[static_cast<size_t>(slot)] = static_cast<std::uint8_t>(present);
+                if (present) {
+                    std::copy_n(samples, frameSize, scratch.data());
+                    std::fill_n(scratch.data() + frameSize, frameSize, 0.0f);
+                    fft.performRealOnlyForwardTransform(scratch.data(), true);
+                    ambverb::dsp::split(scratch.data(), history.getWritePointer(slot), filters->period + 1);
+                }
+                ++inputChannel;
+                work += transformCost;
+                continue;
             }
+
+            const auto& row = filters->rows[static_cast<size_t>(outputChannel)];
+            if (product < row.size()) {
+                const auto& part = row[product++];
+                const int index = (historyHead + part.lag) % filters->historyLength;
+                const int slot = index * inputs + part.input;
+                if (hasSignal[static_cast<size_t>(slot)] != 0) {
+                    ambverb::dsp::accumulate(history.getReadPointer(slot), part.bins.data(),
+                                              accumulator.data(), filters->period + 1);
+                    activeRow = true;
+                }
+                ++work;
+                continue;
+            }
+
+            auto* nextFrame = next.getWritePointer(outputChannel);
+            auto* remainder = overlap.getWritePointer(outputChannel);
+            if (activeRow) {
+                ambverb::dsp::interleave(accumulator.data(), scratch.data(), filters->period + 1);
+                fft.performRealOnlyInverseTransform(scratch.data());
+                juce::FloatVectorOperations::add(nextFrame, scratch.data(), remainder, frameSize);
+                std::copy_n(scratch.data() + frameSize, frameSize, remainder);
+                std::fill(accumulator.begin(), accumulator.end(), 0.0f);
+            } else {
+                // A silent frame may still overlap the previous frame's tail.
+                std::copy_n(remainder, frameSize, nextFrame);
+                std::fill_n(remainder, frameSize, 0.0f);
+            }
+            activeRow = false;
+            ++outputChannel;
+            product = 0;
+            work += transformCost;
         }
     }
 
-    void calculateCurrentOutputSpectra() noexcept
-    {
-        for (int output = 0; output < numberOfOutputs; ++output) {
-            auto& destination = outputSpectrum[static_cast<std::size_t>(output)];
-            std::memcpy(destination.get(),
-                        tailSpectrum[static_cast<std::size_t>(output)].get(),
-                        2 * numberOfBins * sizeof(float));
-        }
-
-        for (const auto& route : routes) {
-            multiplyAndAccumulate(
-                inputHistory[static_cast<std::size_t>(route.inputChannel)]
-                            [currentPartition],
-                route.impulseSpectra.front(),
-                outputSpectrum[static_cast<std::size_t>(route.outputChannel)]);
-        }
-    }
-
-    void finishPartition() noexcept
-    {
-        for (int output = 0; output < numberOfOutputs; ++output) {
-            const auto outputIndex = static_cast<std::size_t>(output);
-            std::memcpy(overlap[outputIndex].get(),
-                        outputTime[outputIndex].get() + partitionSize,
-                        partitionSize * sizeof(float));
-        }
-
-        for (auto& time : inputTime)
-            time.clear();
-
-        inputPosition = 0;
-        currentPartition = currentPartition == 0
-            ? numberOfPartitions - 1
-            : currentPartition - 1;
-    }
-
-    void multiplyAndAccumulate(const FloatBuffer& input,
-                               const FloatBuffer& impulse,
-                               FloatBuffer& output) noexcept
-    {
-        const int vectorSize = static_cast<int>(numberOfBins);
-        const auto imaginaryOffset = numberOfBins;
-        juce::FloatVectorOperations::addWithMultiply(output.get(),
-                                                      input.get(),
-                                                      impulse.get(),
-                                                      vectorSize);
-        juce::FloatVectorOperations::subtractWithMultiply(output.get(),
-                                                           input.get() + imaginaryOffset,
-                                                           impulse.get() + imaginaryOffset,
-                                                           vectorSize);
-        juce::FloatVectorOperations::addWithMultiply(output.get() + imaginaryOffset,
-                                                      input.get(),
-                                                      impulse.get() + imaginaryOffset,
-                                                      vectorSize);
-        juce::FloatVectorOperations::addWithMultiply(output.get() + imaginaryOffset,
-                                                      input.get() + imaginaryOffset,
-                                                      impulse.get(),
-                                                      vectorSize);
-    }
-
-    void convertInterleavedToSplit(const FloatBuffer& interleaved,
-                                   FloatBuffer& split) noexcept
-    {
-        for (std::size_t bin = 0; bin < numberOfBins; ++bin) {
-            split[bin] = interleaved[2 * bin];
-            split[numberOfBins + bin] = interleaved[2 * bin + 1];
-        }
-    }
-
-    void convertSplitToInterleaved(const FloatBuffer& split,
-                                   FloatBuffer& interleaved) noexcept
-    {
-        interleaved.clear();
-
-        for (std::size_t bin = 0; bin < numberOfBins; ++bin) {
-            interleaved[2 * bin] = split[bin];
-            interleaved[2 * bin + 1] = split[numberOfBins + bin];
-        }
-    }
-
-    double sampleRate = 0.0;
-    int maximumBlockSize = 0;
-    int numberOfInputs = 0;
-    int numberOfOutputs = 0;
-    std::size_t partitionSize = 0;
-    std::size_t fftSize = 0;
-    std::size_t numberOfBins = 0;
+    std::shared_ptr<const Filters> filters;
+    const int inputs, outputs, frameSize, totalWork;
     juce::dsp::FFT fft;
-    std::vector<Route> routes;
-    std::vector<FloatBuffer> inputTime;
-    std::vector<FloatBuffer> inputTransformWorkspace;
-    std::vector<std::vector<FloatBuffer>> inputHistory;
-    std::vector<FloatBuffer> outputSpectrum;
-    std::vector<FloatBuffer> tailSpectrum;
-    std::vector<FloatBuffer> outputTime;
-    std::vector<FloatBuffer> overlap;
-    std::size_t numberOfPartitions = 0;
-    std::size_t currentPartition = 0;
-    std::size_t inputPosition = 0;
-    bool prepared = false;
+    juce::AudioBuffer<float> history;
+    std::vector<std::uint8_t> hasSignal;
+    juce::AudioBuffer<float> collecting, previous, playing, next, overlap;
+    bool activeRow = false;
+    std::vector<float> scratch, accumulator;
+    int position = 0, historyHead = 0, inputChannel = 0, outputChannel = 0, work = 0;
+    size_t product = 0;
 };

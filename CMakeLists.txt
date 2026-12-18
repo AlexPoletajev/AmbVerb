@@ -24,6 +24,10 @@ set(AMBVERB_MATRIX_DIR "${CMAKE_CURRENT_SOURCE_DIR}/AmbVerb/RotationMatrices")
 option(AMBVERB_STEREO_COMPATIBILITY
     "Expose a stereo bus and encode/decode it around the 16-channel DSP core"
     OFF)
+set(AMBVERB_DEFAULT_ORDER 3 CACHE STRING "Initial native Ambisonics bus order (1-7)")
+if (NOT AMBVERB_DEFAULT_ORDER MATCHES "^[1-7]$")
+    message(FATAL_ERROR "AMBVERB_DEFAULT_ORDER must be an integer from 1 to 7")
+endif()
 set(AMBVERB_PRODUCT_NAME "AmbVerb" CACHE STRING "Displayed plug-in product name")
 set(AMBVERB_BUNDLE_ID "com.alexanderpoletajev.ambverb"
     CACHE STRING "Plug-in bundle identifier")
@@ -40,10 +44,10 @@ endif()
 juce_add_binary_data(AmbVerbData
     NAMESPACE BinaryData
     SOURCES
-        "${AMBVERB_MATRIX_DIR}/Rxz3_1"
-        "${AMBVERB_MATRIX_DIR}/Rxz3_2"
-        "${AMBVERB_MATRIX_DIR}/Ryz3_1"
-        "${AMBVERB_MATRIX_DIR}/Ryz3_2"
+        "${AMBVERB_MATRIX_DIR}/Rxz7_1"
+        "${AMBVERB_MATRIX_DIR}/Rxz7_2"
+        "${AMBVERB_MATRIX_DIR}/Ryz7_1"
+        "${AMBVERB_MATRIX_DIR}/Ryz7_2"
 )
 
 juce_add_plugin(AmbVerb
@@ -62,22 +66,40 @@ juce_add_plugin(AmbVerb
     VST3_CATEGORIES Fx Reverb
 )
 
+if (APPLE)
+    # A host can link its own JUCE. Keep its C++ globals (in particular
+    # String storage) and our copy separate even with default ObjC++
+    # visibility. Export only the format entry points from each bundle.
+    target_link_options(AmbVerb_VST3 PRIVATE
+        "LINKER:-exported_symbol,_bundleEntry"
+        "LINKER:-exported_symbol,_bundleExit"
+        "LINKER:-exported_symbol,_GetPluginFactory")
+    target_link_options(AmbVerb_AU PRIVATE
+        "LINKER:-exported_symbol,_$<TARGET_PROPERTY:AmbVerb,JUCE_AU_EXPORT_PREFIX>Factory"
+        "LINKER:-exported_symbol,_JuceAUFactory")
+endif()
+
 juce_generate_juce_header(AmbVerb)
 
 target_sources(AmbVerb
     PRIVATE
         "${AMBVERB_SOURCE_DIR}/CompilationFlags.h"
-        "${AMBVERB_SOURCE_DIR}/BufferStorage.hpp"
+        "${AMBVERB_SOURCE_DIR}/PortableDsp.hpp"
         "${AMBVERB_SOURCE_DIR}/EarlyReflections.cpp"
         "${AMBVERB_SOURCE_DIR}/EarlyReflections.hpp"
         "${AMBVERB_SOURCE_DIR}/FeedbackDelayNetwork.cpp"
         "${AMBVERB_SOURCE_DIR}/FeedbackDelayNetwork.hpp"
         "${AMBVERB_SOURCE_DIR}/PluginEditor.cpp"
         "${AMBVERB_SOURCE_DIR}/PluginEditor.h"
+        "${AMBVERB_SOURCE_DIR}/PluginLookAndFeel.hpp"
+        "${AMBVERB_SOURCE_DIR}/RoomResponse.hpp"
+        "${AMBVERB_SOURCE_DIR}/ResponsePlot.hpp"
+        "${AMBVERB_SOURCE_DIR}/RoomField.hpp"
+        "${AMBVERB_SOURCE_DIR}/ResponseView.hpp"
         "${AMBVERB_SOURCE_DIR}/PluginProcessor.cpp"
         "${AMBVERB_SOURCE_DIR}/PluginProcessor.h"
         "${AMBVERB_SOURCE_DIR}/PartitionedConvolution.hpp"
-        "${AMBVERB_SOURCE_DIR}/PortableDsp.hpp"
+        "${AMBVERB_SOURCE_DIR}/ReverbEngine.hpp"
 )
 
 target_compile_features(AmbVerb PRIVATE cxx_std_17)
@@ -87,6 +109,7 @@ target_compile_definitions(AmbVerb
         JUCE_WEB_BROWSER=0
         JUCE_USE_CURL=0
         JUCE_VST3_CAN_REPLACE_VST2=0
+        AMBVERB_DEFAULT_ORDER=${AMBVERB_DEFAULT_ORDER}
 )
 
 if (AMBVERB_STEREO_COMPATIBILITY)
@@ -104,31 +127,23 @@ target_link_libraries(AmbVerb
         juce::juce_recommended_warning_flags
 )
 
+function(ambverb_processor_tool target source)
+    juce_add_console_app(${target} PRODUCT_NAME "${target}")
+    # Use the plug-in's JUCE configuration and already compiled modules. The
+    # plug-in exports JUCE_STANDALONE_APPLICATION as a public definition.
+    get_target_property(definitions ${target} COMPILE_DEFINITIONS)
+    list(REMOVE_ITEM definitions JUCE_STANDALONE_APPLICATION=1)
+    set_property(TARGET ${target} PROPERTY COMPILE_DEFINITIONS "${definitions}")
+    target_sources(${target} PRIVATE "Tests/${source}")
+    target_include_directories(${target} PRIVATE
+        "${AMBVERB_SOURCE_DIR}" "$<TARGET_PROPERTY:AmbVerb,INCLUDE_DIRECTORIES>")
+    target_compile_features(${target} PRIVATE cxx_std_17)
+    target_link_libraries(${target} PRIVATE AmbVerb AmbVerbData)
+    add_dependencies(${target} AmbVerb)
+endfunction()
+
 if (AMBVERB_STEREO_COMPATIBILITY)
-    juce_add_console_app(AmbVerbStereoSmoke
-        PRODUCT_NAME "AmbVerb Stereo Smoke Test"
-    )
-
-    juce_generate_juce_header(AmbVerbStereoSmoke)
-
-    target_sources(AmbVerbStereoSmoke
-        PRIVATE
-            "${CMAKE_CURRENT_SOURCE_DIR}/Tests/StereoCompatibilityMain.cpp"
-    )
-
-    target_include_directories(AmbVerbStereoSmoke
-        PRIVATE
-            "${AMBVERB_SOURCE_DIR}"
-    )
-
-    target_compile_features(AmbVerbStereoSmoke PRIVATE cxx_std_17)
-
-    target_link_libraries(AmbVerbStereoSmoke
-        PRIVATE
-            AmbVerb
-            AmbVerbData
-            juce::juce_audio_utils
-    )
+    ambverb_processor_tool(AmbVerbStereoSmoke StereoCompatibilityMain.cpp)
 endif()
 
 include(CTest)
@@ -141,40 +156,22 @@ if (BUILD_TESTING)
             -P "${CMAKE_CURRENT_SOURCE_DIR}/Tests/ValidateRotationMatrices.cmake"
     )
 
-    juce_add_console_app(AmbVerbAudioRegression
-        PRODUCT_NAME "AmbVerb Audio Regression"
-    )
+    ambverb_processor_tool(AmbVerbProcessorChecks ProcessorChecks.cpp)
+    add_test(NAME AmbVerbProcessor COMMAND AmbVerbProcessorChecks)
 
-    juce_generate_juce_header(AmbVerbAudioRegression)
-
-    target_sources(AmbVerbAudioRegression
-        PRIVATE
-            "${CMAKE_CURRENT_SOURCE_DIR}/Tests/AudioRegressionMain.cpp"
-    )
-
-    target_include_directories(AmbVerbAudioRegression
-        PRIVATE
-            "${AMBVERB_SOURCE_DIR}"
-    )
-
-    target_compile_features(AmbVerbAudioRegression PRIVATE cxx_std_17)
-
-    target_compile_definitions(AmbVerbAudioRegression
-        PRIVATE
-            JUCE_WEB_BROWSER=0
-            JUCE_USE_CURL=0
-    )
-
-    target_link_libraries(AmbVerbAudioRegression
-        PRIVATE
-            AmbVerb
-            AmbVerbData
-            juce::juce_audio_formats
-            juce::juce_audio_utils
-        PUBLIC
-            juce::juce_recommended_config_flags
-            juce::juce_recommended_warning_flags
-    )
+    juce_add_console_app(AmbVerbVst3HostTest PRODUCT_NAME "AmbVerb VST3 Host Test")
+    target_sources(AmbVerbVst3HostTest PRIVATE Tests/Vst3HostMain.cpp)
+    target_compile_features(AmbVerbVst3HostTest PRIVATE cxx_std_17)
+    target_compile_definitions(AmbVerbVst3HostTest PRIVATE
+        JUCE_PLUGINHOST_VST3=1 JUCE_USE_CURL=0 JUCE_WEB_BROWSER=0)
+    target_link_libraries(AmbVerbVst3HostTest PRIVATE juce::juce_audio_processors)
+    add_dependencies(AmbVerbVst3HostTest AmbVerb_VST3)
+    get_target_property(vst3_path AmbVerb_VST3 JUCE_PLUGIN_ARTEFACT_FILE)
+    set(host_order ${AMBVERB_DEFAULT_ORDER})
+    if (AMBVERB_STEREO_COMPATIBILITY)
+        set(host_order 0)
+    endif()
+    add_test(NAME AmbVerbVst3Host COMMAND AmbVerbVst3HostTest "${vst3_path}" ${host_order})
 
     juce_add_console_app(AmbVerbPartitionedConvolutionTest
         PRODUCT_NAME "AmbVerb Partitioned Convolution Test"
@@ -211,40 +208,7 @@ if (BUILD_TESTING)
         COMMAND AmbVerbPartitionedConvolutionTest
     )
 
-    juce_add_console_app(AmbVerbDspBenchmark
-        PRODUCT_NAME "AmbVerb DSP Benchmark"
-    )
-
-    juce_generate_juce_header(AmbVerbDspBenchmark)
-
-    target_sources(AmbVerbDspBenchmark
-        PRIVATE
-            "${CMAKE_CURRENT_SOURCE_DIR}/Tests/DspBenchmarkMain.cpp"
-    )
-
-    target_include_directories(AmbVerbDspBenchmark
-        PRIVATE
-            "${AMBVERB_SOURCE_DIR}"
-    )
-
-    target_compile_features(AmbVerbDspBenchmark PRIVATE cxx_std_17)
-
-    target_compile_definitions(AmbVerbDspBenchmark
-        PRIVATE
-            JUCE_WEB_BROWSER=0
-            JUCE_USE_CURL=0
-    )
-
-    target_link_libraries(AmbVerbDspBenchmark
-        PRIVATE
-            AmbVerb
-            AmbVerbData
-            juce::juce_audio_utils
-        PUBLIC
-            juce::juce_recommended_config_flags
-            juce::juce_recommended_warning_flags
-    )
-
+    ambverb_processor_tool(AmbVerbDspBenchmark DspBenchmarkMain.cpp)
     set(AMBVERB_BENCHMARK_ARTIFACT_DIR
         "${CMAKE_CURRENT_BINARY_DIR}/DspBenchmark")
 
@@ -256,31 +220,36 @@ if (BUILD_TESTING)
         COMMENT "Running AmbVerb DSP benchmark"
     )
 
-    set(AMBVERB_AUDIO_REFERENCE_DIR
-        "${CMAKE_CURRENT_SOURCE_DIR}/Tests/ReferenceAudio")
-    set(AMBVERB_AUDIO_ARTIFACT_DIR
-        "${CMAKE_CURRENT_BINARY_DIR}/AudioRegression")
-
-    add_custom_target(AmbVerbCaptureAudioReference
-        COMMAND "$<TARGET_FILE:AmbVerbAudioRegression>"
-            --capture "${AMBVERB_AUDIO_REFERENCE_DIR}"
-        DEPENDS AmbVerbAudioRegression
-        USES_TERMINAL
-        COMMENT "Capturing AmbVerb audio regression reference WAV files"
-    )
-
-    if (EXISTS "${AMBVERB_AUDIO_REFERENCE_DIR}/manifest.json")
-        add_test(
-            NAME AmbVerbAudioRegressionTest
-            COMMAND AmbVerbAudioRegression
-                --compare "${AMBVERB_AUDIO_REFERENCE_DIR}"
-                --artifacts "${AMBVERB_AUDIO_ARTIFACT_DIR}/current"
-        )
+    if (AMBVERB_STEREO_COMPATIBILITY)
+        add_test(NAME AmbVerbStereo COMMAND AmbVerbStereoSmoke)
     else()
-        add_test(
-            NAME AmbVerbAudioBaselineCandidate
-            COMMAND AmbVerbAudioRegression
-                --capture "${AMBVERB_AUDIO_ARTIFACT_DIR}/baseline-candidate"
+        ambverb_processor_tool(AmbVerbAudioRegression AudioRegressionMain.cpp)
+        set(AMBVERB_AUDIO_REFERENCE_DIR
+            "${CMAKE_CURRENT_SOURCE_DIR}/Tests/ReferenceAudio")
+        set(AMBVERB_AUDIO_ARTIFACT_DIR
+            "${CMAKE_CURRENT_BINARY_DIR}/AudioRegression")
+
+        add_custom_target(AmbVerbCaptureAudioReference
+            COMMAND "$<TARGET_FILE:AmbVerbAudioRegression>"
+                --capture "${AMBVERB_AUDIO_REFERENCE_DIR}"
+            DEPENDS AmbVerbAudioRegression
+            USES_TERMINAL
+            COMMENT "Capturing AmbVerb audio regression reference WAV files"
         )
+
+        if (EXISTS "${AMBVERB_AUDIO_REFERENCE_DIR}/manifest.json")
+            add_test(
+                NAME AmbVerbAudioRegressionTest
+                COMMAND AmbVerbAudioRegression
+                    --compare "${AMBVERB_AUDIO_REFERENCE_DIR}"
+                    --artifacts "${AMBVERB_AUDIO_ARTIFACT_DIR}/current"
+            )
+        else()
+            add_test(
+                NAME AmbVerbAudioBaselineCandidate
+                COMMAND AmbVerbAudioRegression
+                    --capture "${AMBVERB_AUDIO_ARTIFACT_DIR}/baseline-candidate"
+            )
+        endif()
     endif()
 endif()
